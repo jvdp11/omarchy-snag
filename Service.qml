@@ -1,0 +1,210 @@
+import QtQuick
+import Quickshell
+import Quickshell.Io
+
+// Snag's state, once for all bars: the downloads (from `snag list --watch`),
+// the settings and the link on the clipboard.
+//
+//   settings   ~/.config/omarchy/omarchy-snag.json   (shared with bin/snag)
+//   downloads  ~/.local/state/omarchy-snag/jobs/      (written by bin/snag)
+Item {
+  id: root
+
+  property var shell: null
+  property var manifest: null
+  property var barWidgetRegistry: null
+  property var pluginRegistry: null
+
+  readonly property string home: String(Quickshell.env("HOME") || "")
+  readonly property string bin: decodeURIComponent(String(Qt.resolvedUrl("bin/snag")).replace(/^file:\/\//, ""))
+  readonly property string settingsPath: home + "/.config/omarchy/omarchy-snag.json"
+
+  // ---- Settings (keep in sync with DEFAULTS in bin/snag) -------------------
+  readonly property var defaults: ({
+    folder: "", perSite: false, saveAs: "video", quality: "1080", format: "compatible",
+    gifWidth: 480, gifFps: 15, clipboard: "suggest", afterDownload: "nothing",
+    notify: true, cookies: "off", filename: "%(title).80B [%(id)s].%(ext)s", keep: 50
+  })
+  property var settings: defaults
+  property string defaultFolder: home + "/Downloads"
+  readonly property string folder: settings.folder ? settings.folder : defaultFolder
+
+  function setting(name) {
+    var v = settings[name]
+    return v === undefined || v === null ? defaults[name] : v
+  }
+
+  function setSetting(name, value) {
+    if (!(name in defaults)) return
+    var next = {}
+    for (var k in defaults) next[k] = setting(k)
+    next[name] = value
+    settings = next
+    settingsFile.setText(JSON.stringify(next, null, 2) + "\n")
+  }
+
+  function loadSettings(text) {
+    var raw = {}
+    try { raw = JSON.parse(text) } catch (e) { raw = {} }
+    var next = {}
+    for (var k in defaults) next[k] = (raw && raw[k] !== undefined && raw[k] !== null) ? raw[k] : defaults[k]
+    settings = next
+  }
+
+  // ---- Downloads -------------------------------------------------------------
+  property var jobs: []
+  readonly property var activeJobs: jobs.filter(function(j) { return j.state === "queued" || j.state === "downloading" || j.state === "converting" })
+  readonly property int activeCount: activeJobs.length
+  readonly property real progress: {
+    if (activeCount === 0) return 0
+    var sum = 0
+    for (var i = 0; i < activeJobs.length; i++) sum += Number(activeJobs[i].percent) || 0
+    return sum / activeCount / 100
+  }
+  // Briefly true after a download finishes or fails, for the pill.
+  property string flash: ""   // "" | "done" | "error"
+  property var seenStates: ({})
+
+  function onListing(line) {
+    var data
+    try { data = JSON.parse(line) } catch (e) { return }
+    if (!data || !Array.isArray(data.jobs)) return
+    var next = {}
+    for (var i = 0; i < data.jobs.length; i++) {
+      var j = data.jobs[i]
+      var before = seenStates[j.id]
+      if (before !== undefined && before !== j.state && (j.state === "done" || j.state === "error")) {
+        flash = j.state
+        flashTimer.restart()
+      }
+      next[j.id] = j.state
+    }
+    seenStates = next
+    jobs = data.jobs
+  }
+
+  function hasDownloaded(url) {
+    for (var i = 0; i < jobs.length; i++)
+      if (jobs[i].url === url && jobs[i].state === "done" && jobs[i].exists) return true
+    return false
+  }
+
+  // ---- The clipboard ---------------------------------------------------------
+  readonly property var noLink: ({ url: "", site: "", kind: "none", known: false })
+  property var clip: noLink
+  property bool clipPrimed: false
+  property string dismissedUrl: ""
+  readonly property string clipboardMode: setting("clipboard")
+  // A post link on the clipboard that hasn't been snagged yet.
+  readonly property bool hasSuggestion: clipboardMode === "suggest" && clip.known && clip.url !== dismissedUrl
+                                       && !hasDownloaded(clip.url) && !isActive(clip.url)
+
+  function isActive(url) {
+    for (var i = 0; i < activeJobs.length; i++) if (activeJobs[i].url === url) return true
+    return false
+  }
+
+  function onClipboard(line) {
+    var info
+    try { info = JSON.parse(line) } catch (e) { return }
+    if (!info || typeof info.url !== "string") return
+    var first = !clipPrimed
+    clipPrimed = true
+    if (info.url === clip.url) return
+    clip = info
+    // The link already there when the shell started is not a new copy.
+    if (!first && clipboardMode === "auto" && info.known && !isActive(info.url)) grab(info.url, "")
+  }
+
+  // ---- Actions ---------------------------------------------------------------
+  function run(args) { Quickshell.execDetached([root.bin].concat(args)) }
+
+  function grab(url, saveAs) {
+    var args = []
+    if (url) args.push(url)
+    if (saveAs) args.push("--as", saveAs)
+    run(args)
+    if (url && url === clip.url) dismissedUrl = url
+  }
+  function grabClipboard(saveAs) { grab("", saveAs) }
+  function dismissSuggestion() { dismissedUrl = clip.url }
+  function cancel(id) { run(["cancel", id]) }
+  function retry(id) { run(["retry", id]) }
+  function remove(id, deleteFile) { run(deleteFile ? ["remove", id, "--delete"] : ["remove", id]) }
+  function openFile(id) { run(["open", id]) }
+  function reveal(id) { run(["reveal", id]) }
+  function copyFile(id) { run(["copy", id]) }
+  function copyPath(id) { run(["copy", id, "--path"]) }
+  function openFolder() { run(["reveal", "--folder"]) }
+  function clearFinished() { run(["clear"]) }
+
+  // ---- Processes -------------------------------------------------------------
+  property string ytdlpVersion: ""
+
+  FileView {
+    id: settingsFile
+    path: root.settingsPath
+    printErrors: false
+    atomicWrites: true
+    watchChanges: true
+    onLoaded: root.loadSettings(text())
+    onFileChanged: reload()
+  }
+
+  Process {
+    id: listProc
+    command: [root.bin, "list", "--watch"]
+    running: root.home !== ""
+    stdout: SplitParser { onRead: function(line) { root.onListing(line) } }
+    onExited: restartList.start()
+  }
+  Timer { id: restartList; interval: 2000; onTriggered: listProc.running = true }
+
+  Process {
+    id: clipProc
+    command: ["wl-paste", "--type", "text", "--watch", root.bin, "detect", "--stdin"]
+    running: root.clipboardMode !== "off"
+    stdout: SplitParser { onRead: function(line) { root.onClipboard(line) } }
+    onRunningChanged: if (!running) { root.clipPrimed = false; root.clip = root.noLink }
+    onExited: if (root.clipboardMode !== "off") restartClip.start()
+  }
+  Timer { id: restartClip; interval: 3000; onTriggered: clipProc.running = root.clipboardMode !== "off" }
+
+  Process {
+    id: folderProc
+    command: ["xdg-user-dir", "DOWNLOAD"]
+    running: true
+    stdout: StdioCollector {
+      onStreamFinished: {
+        var d = String(text).trim()
+        if (d !== "" && d !== root.home) root.defaultFolder = d
+      }
+    }
+  }
+
+  Process {
+    id: versionProc
+    command: [root.bin, "version"]
+    running: true
+    stdout: StdioCollector {
+      onStreamFinished: {
+        try { root.ytdlpVersion = JSON.parse(text).ytdlp || "" } catch (e) { root.ytdlpVersion = "" }
+      }
+    }
+  }
+
+  Timer { id: flashTimer; interval: 2500; onTriggered: root.flash = "" }
+
+  // omarchy-shell jvdp.snag <method> [args]
+  IpcHandler {
+    target: "jvdp.snag"
+
+    function grab(url: string): void { root.grab(url, "") }
+    function grabAs(url: string, saveAs: string): void { root.grab(url, saveAs) }
+    function grabClipboard(): void { root.grabClipboard("") }
+    function openFolder(): void { root.openFolder() }
+    function status(): string {
+      return JSON.stringify({ active: root.activeCount, progress: root.progress, clipboard: root.clip, folder: root.folder })
+    }
+  }
+}

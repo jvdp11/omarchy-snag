@@ -1,0 +1,24 @@
+{
+  "schemaVersion": 1,
+  "id": "jvdp.snag",
+  "name": "Snag",
+  "version": "0.1.0",
+  "author": "jvdp",
+  "license": "MIT",
+  "description": "Save the video or GIF from a link to a post (X, YouTube, Instagram, TikTok, Reddit, Bluesky…) to your downloads, from the bar or a shortcut.",
+  "kinds": [
+    "service",
+    "bar-widget"
+  ],
+  "entryPoints": {
+    "service": "Service.qml",
+    "barWidget": "BarWidget.qml"
+  },
+  "barWidget": {
+    "displayName": "Snag",
+    "description": "Download videos and GIFs from links to posts",
+    "category": "Files",
+    "allowMultiple": false,
+    "defaultSection": "right"
+  }
+}

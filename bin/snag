@@ -1,0 +1,945 @@
+#!/usr/bin/env python3
+"""Snag: save the video (or GIF) from a link to a post, with yt-dlp.
+
+  snag [URL] [--as video|gif|audio] [--force]
+                          download URL, or the link on the clipboard
+  snag detect [TEXT] [--stdin | --clipboard]
+                          what kind of link it is (JSON)
+  snag list [--watch]     downloads, newest first (JSON; --watch: on every change)
+  snag cancel|retry|remove|open|reveal|copy ID
+                          act on one download (remove --delete also deletes the file,
+                          copy --path copies the path instead of the file)
+  snag reveal --folder    open the download folder
+  snag clear              forget finished downloads (files stay)
+  snag settings [get [KEY] | set KEY VALUE]
+  snag version
+
+Settings: ~/.config/omarchy/omarchy-snag.json. Downloads are tracked in
+~/.local/state/omarchy-snag/jobs/<id>.json; each runs as its own background
+process ("snag _run ID"), so the command returns at once.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import time
+import urllib.parse
+from pathlib import Path
+
+HOME = Path.home()
+CONFIG = HOME / ".config/omarchy/omarchy-snag.json"
+STATE = Path(os.environ.get("XDG_STATE_HOME") or HOME / ".local/state") / "omarchy-snag"
+JOBS = STATE / "jobs"
+THUMBS = STATE / "thumbs"
+TMP = STATE / "tmp"
+
+SAVE_AS = ("video", "gif", "audio")
+QUALITIES = ("best", "2160", "1440", "1080", "720", "480")
+FORMATS = ("compatible", "original")
+CLIPBOARD_MODES = ("off", "suggest", "auto")
+AFTER = ("nothing", "copy-file", "copy-path", "open", "reveal")
+BROWSERS = ("off", "chromium", "brave", "chrome", "firefox", "vivaldi", "edge", "opera")
+ACTIVE = ("queued", "downloading", "converting")
+
+DIRECT_EXT = (".mp4", ".m4v", ".mov", ".webm", ".mkv", ".gif", ".gifv", ".mp3", ".m4a", ".ogg", ".opus", ".wav")
+
+
+def default_folder() -> str:
+    try:
+        out = subprocess.run(["xdg-user-dir", "DOWNLOAD"], capture_output=True, text=True, timeout=2).stdout.strip()
+        if out and out != str(HOME):
+            return out
+    except Exception:
+        pass
+    return str(HOME / "Downloads")
+
+
+DEFAULTS = {
+    "folder": "",            # "" = the XDG download folder
+    "perSite": False,        # <folder>/<site>/
+    "saveAs": "video",
+    "quality": "1080",
+    "format": "compatible",  # compatible = H.264/AAC MP4 that plays everywhere
+    "gifWidth": 480,
+    "gifFps": 15,
+    "clipboard": "suggest",  # off | suggest (offer it in the bar) | auto (download right away)
+    "afterDownload": "nothing",
+    "notify": True,
+    "cookies": "off",        # browser to borrow logins from, for posts that need one
+    "filename": "%(title).80B [%(id)s].%(ext)s",
+    "keep": 50,              # downloads remembered in the list
+}
+
+
+# ---------------------------------------------------------------------------
+# Settings
+
+def load_settings() -> dict:
+    s = dict(DEFAULTS)
+    try:
+        raw = json.loads(CONFIG.read_text())
+        if isinstance(raw, dict):
+            for k, v in raw.items():
+                if k in DEFAULTS:
+                    s[k] = v
+    except (OSError, ValueError):
+        pass
+    return validate(s)
+
+
+def validate(s: dict) -> dict:
+    def pick(key, allowed):
+        if s.get(key) not in allowed:
+            s[key] = DEFAULTS[key]
+
+    pick("saveAs", SAVE_AS)
+    pick("quality", QUALITIES)
+    pick("format", FORMATS)
+    pick("clipboard", CLIPBOARD_MODES)
+    pick("afterDownload", AFTER)
+    pick("cookies", BROWSERS)
+    for key, lo, hi in (("gifWidth", 120, 1280), ("gifFps", 5, 30), ("keep", 5, 500)):
+        try:
+            s[key] = max(lo, min(hi, int(s[key])))
+        except (TypeError, ValueError):
+            s[key] = DEFAULTS[key]
+    for key in ("perSite", "notify"):
+        s[key] = bool(s.get(key))
+    if not isinstance(s.get("folder"), str):
+        s["folder"] = ""
+    name = s.get("filename")
+    if not isinstance(name, str) or "%(ext)s" not in name or "/" in name or len(name) > 200:
+        s["filename"] = DEFAULTS["filename"]
+    return s
+
+
+def save_settings(s: dict) -> None:
+    CONFIG.parent.mkdir(parents=True, exist_ok=True)
+    write_json(CONFIG, validate(s), indent=2)
+
+
+def folder_of(s: dict) -> Path:
+    f = (s.get("folder") or "").strip()
+    return Path(os.path.expanduser(f)) if f else Path(default_folder())
+
+
+# ---------------------------------------------------------------------------
+# Link detection
+
+# (label, hosts, path pattern that marks a post with media; None = any path)
+SITES = [
+    ("X", ("x.com", "twitter.com", "fxtwitter.com", "vxtwitter.com", "fixupx.com", "fixvx.com", "nitter.net"), r"/status(?:es)?/\d+"),
+    ("YouTube", ("youtube.com", "youtube-nocookie.com", "music.youtube.com"), r"^/(?:watch|shorts/|live/|embed/|clip/)"),
+    ("YouTube", ("youtu.be",), r"^/[\w-]{6,}"),
+    ("Instagram", ("instagram.com",), r"^/(?:[\w.]+/)?(?:p|reel|reels|tv)/"),
+    ("TikTok", ("tiktok.com",), r"/video/\d+|^/t/|^/@[\w.]+/photo/"),
+    ("TikTok", ("vm.tiktok.com", "vt.tiktok.com"), None),
+    ("Reddit", ("reddit.com", "old.reddit.com", "new.reddit.com"), r"/comments/|^/r/\w+/s/"),
+    ("Reddit", ("v.redd.it", "redd.it"), None),
+    ("Bluesky", ("bsky.app",), r"/post/"),
+    ("Threads", ("threads.net", "threads.com"), r"/post/"),
+    ("Facebook", ("fb.watch",), None),
+    ("Facebook", ("facebook.com",), r"/videos?/|/reel/|/watch|/share/[rv]/|^/[\w-]+$"),
+    ("Vimeo", ("vimeo.com", "player.vimeo.com"), r"^/(?:video/)?\d+"),
+    ("Twitch", ("clips.twitch.tv",), None),
+    ("Twitch", ("twitch.tv",), r"/clip/|^/videos/\d+"),
+    ("Streamable", ("streamable.com",), r"^/\w+"),
+    ("Imgur", ("imgur.com", "i.imgur.com"), r"^/(?:a/|gallery/)?\w+"),
+    ("Giphy", ("giphy.com", "media.giphy.com"), r"/gifs/|/media/"),
+    ("Tenor", ("tenor.com",), r"/view/"),
+    ("LinkedIn", ("linkedin.com",), r"/posts/|/feed/update/"),
+    ("Tumblr", ("tumblr.com",), r"/post/|^/[\w-]+/\d+"),
+    ("Dailymotion", ("dailymotion.com", "dai.ly"), r"/video/|^/\w+"),
+    ("9GAG", ("9gag.com",), r"/gag/"),
+    ("Kick", ("kick.com",), r"/clips?/|/videos/"),
+    ("Pinterest", ("pinterest.com", "pin.it"), r"/pin/|^/\w+"),
+    ("SoundCloud", ("soundcloud.com",), r"^/[\w-]+/[\w-]+"),
+]
+
+URL_RE = re.compile(r"https?://[^\s<>\"'`]+", re.I)
+BARE_RE = re.compile(r"(?<![\w@/.])((?:www\.|m\.|mobile\.)?(?:x|twitter|youtube|youtu|instagram|tiktok|reddit|bsky|vimeo)\.(?:com|be|app)/[^\s<>\"'`]+)", re.I)
+
+
+def find_url(text: str) -> str:
+    text = (text or "")[:8192]
+    m = URL_RE.search(text)
+    if m:
+        url = m.group(0)
+    else:
+        m = BARE_RE.search(text)
+        if not m:
+            return ""
+        url = "https://" + m.group(1)
+    return url.rstrip(".,;:!?)]}>»”’")
+
+
+def host_of(parts) -> str:
+    h = (parts.hostname or "").lower()
+    for p in ("www.", "m.", "mobile."):
+        if h.startswith(p):
+            h = h[len(p):]
+    return h
+
+
+def site_for(host: str, path: str):
+    for label, hosts, pattern in SITES:
+        if any(host == h or host.endswith("." + h) for h in hosts):
+            return label, pattern is None or re.search(pattern, path) is not None
+    return None, False
+
+
+def normalize(url: str, site: str | None) -> str:
+    """Drop tracking parameters, so the same post is recognised again."""
+    p = urllib.parse.urlsplit(url)
+    host, path, query = host_of(p), p.path, ""
+    q = urllib.parse.parse_qs(p.query)
+    if site == "X":
+        host = "x.com"
+        path = re.sub(r"/(?:photo|video)/\d+/?$", "", path)
+    elif site == "YouTube":
+        query = urllib.parse.urlencode({k: q[k][0] for k in ("v", "t") if k in q})
+        if host == "youtube-nocookie.com":
+            host = "youtube.com"
+    elif site not in ("Instagram", "TikTok", "Threads", "Reddit", "Bluesky", "LinkedIn", "Facebook"):
+        return url
+    return urllib.parse.urlunsplit(("https", host, path, query, ""))
+
+
+def detect(text: str) -> dict:
+    url = find_url(text)
+    if not url:
+        return {"url": "", "site": "", "kind": "none", "known": False}
+    try:
+        p = urllib.parse.urlsplit(url)
+    except ValueError:
+        return {"url": "", "site": "", "kind": "none", "known": False}
+    host = host_of(p)
+    if not host or "." not in host:
+        return {"url": "", "site": "", "kind": "none", "known": False}
+    path = p.path or "/"
+    ext = os.path.splitext(path.lower())[1]
+    site, is_post = site_for(host, path)
+    if ext in DIRECT_EXT:
+        return {"url": url, "site": site or host, "kind": "gif" if ext in (".gif", ".gifv") else "file", "known": True}
+    if site:
+        return {"url": normalize(url, site), "site": site, "kind": "post" if is_post else "page", "known": is_post}
+    return {"url": url, "site": host, "kind": "page", "known": False}
+
+
+def clipboard_text() -> str:
+    try:
+        types = subprocess.run(["wl-paste", "--list-types"], capture_output=True, text=True, timeout=2).stdout.split()
+        if not any(t.startswith("text/") or t in ("UTF8_STRING", "STRING", "TEXT") for t in types):
+            return ""
+        out = subprocess.run(["wl-paste", "--no-newline", "--type", "text"], capture_output=True, timeout=2).stdout
+        return out[:8192].decode("utf-8", "replace")
+    except Exception:
+        return ""
+
+
+# ---------------------------------------------------------------------------
+# Jobs
+
+def write_json(path: Path, data, indent=None) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    tmp.write_text(json.dumps(data, indent=indent, ensure_ascii=False) + "\n")
+    os.replace(tmp, path)
+
+
+def job_path(jid: str) -> Path:
+    if not re.fullmatch(r"[0-9]{8}-[0-9]{6}-[0-9a-f]{4}", jid or ""):
+        raise SystemExit(f"snag: no download '{jid}'")
+    return JOBS / f"{jid}.json"
+
+
+def read_job(jid: str) -> dict | None:
+    try:
+        return json.loads(job_path(jid).read_text())
+    except (OSError, ValueError):
+        return None
+
+
+def all_jobs() -> list[dict]:
+    out = []
+    for f in JOBS.glob("*.json"):
+        try:
+            out.append(json.loads(f.read_text()))
+        except (OSError, ValueError):
+            continue
+    return sorted(out, key=lambda j: j.get("created") or 0, reverse=True)
+
+
+def worker_alive(job: dict) -> bool:
+    pid = job.get("pid")
+    if not isinstance(pid, int) or pid <= 0:
+        return False
+    try:
+        cmd = Path(f"/proc/{pid}/cmdline").read_bytes().split(b"\0")
+    except OSError:
+        return False
+    return b"_run" in cmd and job["id"].encode() in cmd
+
+
+def reap(jobs: list[dict]) -> None:
+    """Mark downloads whose worker died (reboot, kill) as failed."""
+    now = time.time()
+    for j in jobs:
+        if j.get("state") in ACTIVE and not worker_alive(j) and now - j.get("created", now) > 20:
+            j.update(state="error", error="Stopped before it finished", finished=now)
+            write_json(job_path(j["id"]), j)
+
+
+def prune(keep: int) -> None:
+    jobs = all_jobs()
+    done = [j for j in jobs if j.get("state") not in ACTIVE]
+    for j in done[max(0, keep - (len(jobs) - len(done))):]:
+        forget(j)
+
+
+def forget(job: dict) -> None:
+    try:
+        job_path(job["id"]).unlink()
+    except OSError:
+        pass
+    try:
+        (THUMBS / f"{job['id']}.jpg").unlink()
+    except OSError:
+        pass
+
+
+def new_job(info: dict, save_as: str, s: dict) -> dict:
+    jid = time.strftime("%Y%m%d-%H%M%S") + "-" + os.urandom(2).hex()
+    folder = folder_of(s)
+    job = {
+        "id": jid,
+        "url": info["url"],
+        "site": info["site"],
+        "kind": info["kind"],
+        "as": save_as,
+        "state": "queued",
+        "percent": 0,
+        "speed": "",
+        "eta": "",
+        "title": "",
+        "uploader": "",
+        "duration": 0,
+        "files": [],
+        "size": 0,
+        "thumb": "",
+        "error": "",
+        "created": time.time(),
+        "finished": 0,
+        "pid": 0,
+        "options": {
+            "folder": str(folder),
+            "perSite": s["perSite"],
+            "quality": s["quality"],
+            "format": s["format"],
+            "gifWidth": s["gifWidth"],
+            "gifFps": s["gifFps"],
+            "cookies": s["cookies"],
+            "filename": s["filename"],
+            "afterDownload": s["afterDownload"],
+            "notify": s["notify"],
+        },
+    }
+    write_json(job_path(jid), job)
+    return job
+
+
+def spawn(jid: str) -> None:
+    subprocess.Popen(
+        [sys.executable, os.path.realpath(__file__), "_run", jid],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        start_new_session=True,
+        close_fds=True,
+    )
+
+
+def existing_download(url: str, save_as: str) -> dict | None:
+    for j in all_jobs():
+        if j.get("url") == url and j.get("as") == save_as and j.get("state") == "done":
+            files = j.get("files") or []
+            if files and all(os.path.exists(f) for f in files):
+                return j
+    return None
+
+
+# ---------------------------------------------------------------------------
+# The worker
+
+def safe_dir_name(name: str) -> str:
+    name = re.sub(r"[^\w .-]+", "", name).strip(" .") or "other"
+    return name[:40]
+
+
+def ytdlp_command(job: dict, out_dir: Path, tmp_dir: Path, as_video_for_gif: bool) -> list[str]:
+    o = job["options"]
+    cmd = [
+        "yt-dlp", "--ignore-config", "--no-playlist", "-I", "1:10",
+        "--newline", "--progress", "--quiet", "--no-simulate", "--no-mtime",
+        "--trim-filenames", "180",
+        "--progress-template", "download:SNAGP %(progress._percent_str)s|%(progress._speed_str)s|%(progress._eta_str)s",
+        "--print", "video:SNAGM %(.{title,uploader,extractor_key,duration,id})j",
+        "--print", "after_move:SNAGF %(filepath)s",
+        "-P", str(out_dir), "-P", f"temp:{tmp_dir}",
+        # A file link has no post id worth keeping in the name.
+        "-o", "%(title).120B.%(ext)s" if job["kind"] in ("gif", "file") else o["filename"],
+    ]
+    q = o["quality"]
+    if job["as"] == "audio":
+        cmd += ["-f", "ba/b", "-x", "--audio-format", "mp3", "--audio-quality", "0"]
+    elif job["kind"] in ("gif", "file"):
+        pass  # a file link: take it as it is
+    else:
+        if as_video_for_gif:
+            q = str(min(int(q) if q.isdigit() else 720, 720))
+        sort = [] if q == "best" else [f"res:{q}"]
+        if o["format"] == "compatible" or as_video_for_gif:
+            sort += ["vcodec:h264", "acodec:aac", "ext:mp4:m4a"]
+            cmd += ["--merge-output-format", "mp4"]
+        else:
+            cmd += ["--merge-output-format", "mp4/mkv"]
+        if sort:
+            cmd += ["-S", ",".join(sort)]
+    if o["cookies"] != "off":
+        cmd += ["--cookies-from-browser", o["cookies"]]
+    cmd += ["--", job["url"]]
+    return cmd
+
+
+def friendly_error(lines: list[str], job: dict) -> str:
+    text = "\n".join(lines)
+    errs = [l for l in lines if l.startswith("ERROR:")] or lines[-1:]
+    last = errs[-1] if errs else ""
+    low = text.lower()
+    if "no video could be found" in low or "no video formats found" in low or "there's no video" in low:
+        return "No video in this post"
+    if any(k in low for k in ("login required", "log in", "sign in", "cookies", "age-restricted", "nsfw", "private")):
+        hint = "" if job["options"]["cookies"] != "off" else " · set Browser login in Settings"
+        return "Needs a login" + hint
+    if "unsupported url" in low:
+        return "No video found at this link"
+    if "http error 404" in low or "not found" in low:
+        return "Not found (deleted or private?)"
+    if "rate" in low and "limit" in low:
+        return "Rate limited, try again later"
+    if "unable to download" in low or "timed out" in low or "name resolution" in low:
+        return "Network error"
+    msg = re.sub(r"^ERROR:\s*(\[[^\]]+\]\s*)?([\w-]+:\s*)?", "", last).strip()
+    return (msg or "Download failed")[:160]
+
+
+class Worker:
+    def __init__(self, jid: str):
+        self.jid = jid
+        self.job = read_job(jid)
+        self.last_write = 0.0
+        self.proc: subprocess.Popen | None = None
+
+    def canceled(self) -> bool:
+        cur = read_job(self.jid)
+        return cur is None or cur.get("state") == "canceled"
+
+    def save(self, force=False, **fields) -> None:
+        self.job.update(fields)
+        now = time.monotonic()
+        if not force and now - self.last_write < 0.25:
+            return
+        if self.canceled():
+            raise SystemExit(0)
+        self.last_write = now
+        write_json(job_path(self.jid), self.job)
+
+    def run(self) -> None:
+        if not self.job:
+            return
+        signal.signal(signal.SIGTERM, lambda *_: self.stop())
+        o = self.job["options"]
+        out_dir = Path(o["folder"])
+        if o["perSite"]:
+            out_dir = out_dir / safe_dir_name(self.job["site"])
+        tmp_dir = TMP / self.jid
+        gif = self.job["as"] == "gif"
+        try:
+            out_dir.mkdir(parents=True, exist_ok=True)
+            tmp_dir.mkdir(parents=True, exist_ok=True)
+        except OSError as e:
+            return self.fail(f"Can't write to {out_dir}: {e.strerror}")
+        if not shutil.which("yt-dlp"):
+            return self.fail("yt-dlp is not installed (omarchy pkg add yt-dlp)")
+
+        self.save(force=True, state="downloading", pid=os.getpid(), percent=0, error="", files=[], size=0, thumb="", finished=0)
+        # GIFs are made from a video downloaded next to the job, then converted.
+        dl_dir = tmp_dir / "video" if gif else out_dir
+        cmd = ytdlp_command(self.job, dl_dir, tmp_dir, gif)
+        files, errors = [], []
+        self.proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, errors="replace", bufsize=1)
+        import threading
+
+        def read_err():
+            for line in self.proc.stderr:
+                line = line.strip()
+                if line:
+                    errors.append(line)
+                    del errors[:-30]
+
+        t = threading.Thread(target=read_err, daemon=True)
+        t.start()
+        for line in self.proc.stdout:
+            line = line.rstrip("\n")
+            if line.startswith("SNAGP "):
+                pct, speed, eta = (line[6:].split("|") + ["", "", ""])[:3]
+                try:
+                    p = float(pct.strip().rstrip("%"))
+                except ValueError:
+                    p = self.job["percent"]
+                self.save(percent=round(p, 1), speed=speed.strip() if "Unknown" not in speed else "", eta=eta.strip() if "Unknown" not in eta else "")
+            elif line.startswith("SNAGM "):
+                try:
+                    m = json.loads(line[6:])
+                except ValueError:
+                    m = {}
+                self.save(
+                    force=True,
+                    title=str(m.get("title") or "")[:200],
+                    uploader=str(m.get("uploader") or "")[:80],
+                    duration=float(m.get("duration") or 0) if isinstance(m.get("duration"), (int, float)) else 0,
+                    site=self.job["site"] if self.job["kind"] != "page" else str(m.get("extractor_key") or self.job["site"])[:40],
+                )
+            elif line.startswith("SNAGF "):
+                files.append(line[6:])
+        code = self.proc.wait()
+        t.join(timeout=2)
+        if self.canceled():
+            return
+        files = [f for f in files if os.path.isfile(f)]
+        if code != 0 and not files:
+            return self.fail(friendly_error(errors, self.job))
+
+        if gif:
+            self.save(force=True, state="converting", percent=100, speed="", eta="")
+            gifs = []
+            for f in files:
+                g = self.to_gif(Path(f), out_dir, errors)
+                if g:
+                    gifs.append(str(g))
+            if not gifs:
+                return self.fail("Couldn't make a GIF: " + (errors[-1] if errors else "ffmpeg failed")[:120])
+            files = gifs
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+
+        thumb = self.thumbnail(files[0]) if self.job["as"] != "audio" else ""
+        size = sum(os.path.getsize(f) for f in files if os.path.exists(f))
+        if not self.job.get("title"):
+            self.job["title"] = Path(files[0]).stem
+        self.save(force=True, state="done", percent=100, speed="", eta="", files=files, size=size, thumb=thumb, finished=time.time(), pid=0)
+        after(self.job)
+        if o["notify"]:
+            notify_done(self.job)
+
+    def to_gif(self, src: Path, out_dir: Path, errors: list[str]) -> Path | None:
+        o = self.job["options"]
+        dest = unique(out_dir / (src.stem + ".gif"))
+        if src.suffix.lower() == ".gif":
+            shutil.move(str(src), dest)
+            return dest
+        w, fps = int(o["gifWidth"]), int(o["gifFps"])
+        vf = f"fps={fps},scale='min({w},iw)':-2:flags=lanczos,split[a][b];[a]palettegen=stats_mode=diff[p];[b][p]paletteuse=dither=sierra2_4a"
+        r = subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-y", "-i", str(src), "-vf", vf, "-loop", "0", str(dest)],
+                           capture_output=True, text=True)
+        if r.returncode != 0 or not dest.exists():
+            errors += [l for l in r.stderr.splitlines() if l.strip()][-3:]
+            return None
+        return dest
+
+    def thumbnail(self, f: str) -> str:
+        THUMBS.mkdir(parents=True, exist_ok=True)
+        out = THUMBS / f"{self.jid}.jpg"
+        # A frame a little way in: many videos open on black.
+        start = 0.0
+        try:
+            d = float(subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", f],
+                                     capture_output=True, text=True, timeout=10).stdout.strip() or 0)
+            start = min(d * 0.15, 30.0) if d > 2 else 0.0
+        except (ValueError, subprocess.SubprocessError, OSError):
+            pass
+        try:
+            subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-y", "-ss", f"{start:.2f}", "-i", f, "-frames:v", "1",
+                            "-vf", "thumbnail=30,scale=240:-2", str(out)], capture_output=True, timeout=30)
+        except Exception:
+            return ""
+        return str(out) if out.exists() else ""
+
+    def fail(self, msg: str) -> None:
+        shutil.rmtree(TMP / self.jid, ignore_errors=True)
+        self.save(force=True, state="error", error=msg, speed="", eta="", finished=time.time(), pid=0)
+        if self.job["options"]["notify"]:
+            notify(["--urgency=normal"], "Snag failed", msg)
+
+    def stop(self) -> None:
+        if self.proc and self.proc.poll() is None:
+            self.proc.terminate()
+        raise SystemExit(0)
+
+
+def unique(p: Path) -> Path:
+    if not p.exists():
+        return p
+    for i in range(2, 1000):
+        q = p.with_name(f"{p.stem} ({i}){p.suffix}")
+        if not q.exists():
+            return q
+    return p
+
+
+# ---------------------------------------------------------------------------
+# After a download
+
+def file_uri(f: str) -> str:
+    return "file://" + urllib.parse.quote(f)
+
+
+def copy_files(files: list[str], as_path=False) -> None:
+    if not files or not shutil.which("wl-copy"):
+        return
+    if as_path:
+        data, mime = "\n".join(files), "text/plain"
+    else:
+        data, mime = "".join(file_uri(f) + "\r\n" for f in files), "text/uri-list"
+    subprocess.run(["wl-copy", "--type", mime], input=data.encode(), timeout=5)
+
+
+def open_file(f: str) -> None:
+    subprocess.Popen(["xdg-open", f], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+
+
+def reveal(f: str) -> None:
+    """Show a file in the file manager (FileManager1), else open its folder."""
+    if os.path.isdir(f):
+        return open_file(f)
+    try:
+        r = subprocess.run(
+            ["gdbus", "call", "--session", "--dest", "org.freedesktop.FileManager1",
+             "--object-path", "/org/freedesktop/FileManager1",
+             "--method", "org.freedesktop.FileManager1.ShowItems", f"['{file_uri(f)}']", ""],
+            capture_output=True, timeout=5,
+        )
+        if r.returncode == 0:
+            return
+    except Exception:
+        pass
+    open_file(os.path.dirname(f))
+
+
+def after(job: dict) -> None:
+    what = job["options"].get("afterDownload")
+    files = job.get("files") or []
+    if not files:
+        return
+    if what == "copy-file":
+        copy_files(files)
+    elif what == "copy-path":
+        copy_files(files, as_path=True)
+    elif what == "open":
+        open_file(files[0])
+    elif what == "reveal":
+        reveal(files[0])
+
+
+def notify(extra: list[str], title: str, body: str, wait=False) -> str:
+    if not shutil.which("notify-send"):
+        return ""
+    cmd = ["notify-send", "--app-name=Snag", *extra, title, body]
+    try:
+        if wait:
+            return subprocess.run(cmd, capture_output=True, text=True, timeout=600).stdout.strip()
+        subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+    except Exception:
+        pass
+    return ""
+
+
+def human_size(n: float) -> str:
+    for unit in ("B", "KB", "MB", "GB"):
+        if n < 1024 or unit == "GB":
+            return f"{n:.0f} {unit}" if unit in ("B", "KB") else f"{n:.1f} {unit}"
+        n /= 1024
+    return ""
+
+
+def notify_done(job: dict, again=False) -> None:
+    files = job["files"]
+    name = os.path.basename(files[0])
+    more = f" (+{len(files) - 1} more)" if len(files) > 1 else ""
+    copied = {"copy-file": " · copied", "copy-path": " · path copied"}.get(job["options"].get("afterDownload"), "")
+    body = f"{name}{more}\n{human_size(job.get('size') or 0)}{copied}"
+    title = ("Already snagged" if again else "Snagged") + (f" from {job['site']}" if job.get("site") else "")
+    extra = ["--action=open=Open", "--action=reveal=Show in folder", "--action=copy=Copy"]
+    if job.get("thumb"):
+        extra.append(f"--icon={job['thumb']}")
+    choice = notify(extra, title, body, wait=True)
+    if choice == "open":
+        open_file(files[0])
+    elif choice == "reveal":
+        reveal(files[0])
+    elif choice == "copy":
+        copy_files(files)
+
+
+# ---------------------------------------------------------------------------
+# Commands
+
+def cmd_get(args: list[str]) -> int:
+    s = load_settings()
+    save_as, force, quiet, url = s["saveAs"], False, False, ""
+    it = iter(args)
+    for a in it:
+        if a == "--as":
+            save_as = next(it, "")
+        elif a.startswith("--as="):
+            save_as = a[5:]
+        elif a == "--force":
+            force = True
+        elif a == "--quiet":
+            quiet = True
+        elif a.startswith("-"):
+            return die(f"unknown option {a}")
+        else:
+            url = a
+    if save_as not in SAVE_AS:
+        return die("--as takes video, gif or audio")
+    from_clipboard = not url
+    info = detect(url if url else clipboard_text())
+    if not info["url"]:
+        msg = "No link on the clipboard" if from_clipboard else "That isn't a link"
+        if not quiet:
+            notify([], "Snag", msg + ". Copy the link to a post or video first.")
+        return die(msg)
+    if not force:
+        prev = existing_download(info["url"], save_as)
+        if prev:
+            after(prev)
+            if not quiet and prev["options"].get("notify", True):
+                subprocess.Popen([sys.executable, os.path.realpath(__file__), "_notify", prev["id"]],
+                                 stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+            print(prev["id"])
+            return 0
+    JOBS.mkdir(parents=True, exist_ok=True)
+    reap(all_jobs())
+    job = new_job(info, save_as, s)
+    prune(s["keep"])
+    spawn(job["id"])
+    if not quiet and s["notify"]:
+        what = {"gif": "GIF", "audio": "audio"}.get(save_as, "video")
+        notify(["--expire-time=2500", "--transient"], f"Snagging {what}", f"{info['site']} · {info['url']}")
+    print(job["id"])
+    return 0
+
+
+def cmd_detect(args: list[str]) -> int:
+    if "--stdin" in args:
+        text = sys.stdin.buffer.read(65536)[:8192].decode("utf-8", "replace")
+    elif "--clipboard" in args or not args:
+        text = clipboard_text()
+    else:
+        text = " ".join(args)
+    print(json.dumps(detect(text)), flush=True)
+    return 0
+
+
+def listing() -> dict:
+    jobs = all_jobs()
+    reap(jobs)
+    keys = ("id", "url", "site", "kind", "as", "state", "percent", "speed", "eta", "title", "uploader",
+            "duration", "files", "size", "thumb", "error", "created", "finished")
+    out = []
+    for j in jobs:
+        row = {k: j.get(k) for k in keys}
+        row["exists"] = bool(j.get("files")) and all(os.path.exists(f) for f in j["files"])
+        out.append(row)
+    return {"jobs": out, "active": sum(1 for j in out if j["state"] in ACTIVE)}
+
+
+def signature() -> tuple:
+    try:
+        entries = list(os.scandir(JOBS))
+    except OSError:
+        return ()
+    return tuple(sorted((e.name, e.stat().st_mtime_ns) for e in entries if e.name.endswith(".json")))
+
+
+def cmd_list(args: list[str]) -> int:
+    if "--watch" not in args:
+        print(json.dumps(listing(), ensure_ascii=False))
+        return 0
+    JOBS.mkdir(parents=True, exist_ok=True)
+    last, last_full = None, 0.0
+    try:
+        while True:
+            sig = signature()
+            now = time.monotonic()
+            # Re-list every 10 s anyway: files deleted outside Snag, dead workers.
+            if sig != last or now - last_full > 10:
+                print(json.dumps(listing(), ensure_ascii=False), flush=True)
+                last, last_full = signature(), now
+            time.sleep(0.4)
+    except (BrokenPipeError, KeyboardInterrupt):
+        return 0
+
+
+def need_job(args: list[str]) -> dict:
+    ids = [a for a in args if not a.startswith("-")]
+    if not ids:
+        raise SystemExit("snag: which download? (snag list)")
+    job = read_job(ids[0])
+    if not job:
+        raise SystemExit(f"snag: no download '{ids[0]}'")
+    return job
+
+
+def cmd_cancel(args: list[str]) -> int:
+    job = need_job(args)
+    if job["state"] not in ACTIVE:
+        return 0
+    pid = job.get("pid")
+    job.update(state="canceled", speed="", eta="", finished=time.time(), error="")
+    write_json(job_path(job["id"]), job)
+    if worker_alive(job):
+        try:
+            os.killpg(os.getpgid(pid), signal.SIGTERM)
+        except OSError:
+            pass
+    time.sleep(0.3)
+    shutil.rmtree(TMP / job["id"], ignore_errors=True)
+    return 0
+
+
+def cmd_retry(args: list[str]) -> int:
+    job = need_job(args)
+    if job["state"] in ACTIVE:
+        return 0
+    job.update(state="queued", percent=0, error="", created=time.time(), pid=0)
+    write_json(job_path(job["id"]), job)
+    spawn(job["id"])
+    return 0
+
+
+def cmd_remove(args: list[str]) -> int:
+    job = need_job(args)
+    if job["state"] in ACTIVE:
+        cmd_cancel(args)
+    if "--delete" in args:
+        for f in job.get("files") or []:
+            try:
+                os.unlink(f)
+            except OSError:
+                pass
+    forget(job)
+    return 0
+
+
+def cmd_clear(_args: list[str]) -> int:
+    for j in all_jobs():
+        if j.get("state") not in ACTIVE:
+            forget(j)
+    return 0
+
+
+def cmd_open(args: list[str]) -> int:
+    files = need_job(args).get("files") or []
+    if files:
+        open_file(files[0])
+    return 0
+
+
+def cmd_reveal(args: list[str]) -> int:
+    if "--folder" in args:
+        folder = folder_of(load_settings())
+        folder.mkdir(parents=True, exist_ok=True)
+        open_file(str(folder))
+        return 0
+    files = need_job(args).get("files") or []
+    if files:
+        reveal(files[0])
+    return 0
+
+
+def cmd_copy(args: list[str]) -> int:
+    copy_files([f for f in need_job(args).get("files") or [] if os.path.exists(f)], as_path="--path" in args)
+    return 0
+
+
+def cmd_settings(args: list[str]) -> int:
+    s = load_settings()
+    if not args or args[0] == "get":
+        if len(args) > 1:
+            print(json.dumps(s.get(args[1])))
+        else:
+            print(json.dumps({**s, "resolvedFolder": str(folder_of(s))}, indent=2))
+        return 0
+    if args[0] == "set" and len(args) == 3:
+        key, raw = args[1], args[2]
+        if key not in DEFAULTS:
+            return die(f"unknown setting {key}")
+        if isinstance(DEFAULTS[key], bool):
+            value = raw.lower() in ("1", "true", "on", "yes")
+        elif isinstance(DEFAULTS[key], int):
+            value = int(raw)
+        else:
+            value = raw
+        s[key] = value
+        save_settings(s)
+        return 0
+    return die("usage: snag settings [get [KEY] | set KEY VALUE]")
+
+
+def cmd_version(_args: list[str]) -> int:
+    try:
+        v = subprocess.run(["yt-dlp", "--version"], capture_output=True, text=True, timeout=10).stdout.strip()
+    except Exception:
+        v = ""
+    print(json.dumps({"ytdlp": v, "ffmpeg": bool(shutil.which("ffmpeg"))}))
+    return 0
+
+
+def die(msg: str) -> int:
+    print(f"snag: {msg}", file=sys.stderr)
+    return 1
+
+
+def main(argv: list[str]) -> int:
+    cmd = argv[0] if argv else "get"
+    rest = argv[1:]
+    if cmd == "_run":
+        Worker(rest[0]).run()
+        return 0
+    if cmd == "_notify":
+        job = read_job(rest[0])
+        if job and job.get("files"):
+            notify_done(job, again=True)
+        return 0
+    table = {
+        "get": cmd_get, "detect": cmd_detect, "list": cmd_list, "cancel": cmd_cancel, "retry": cmd_retry,
+        "remove": cmd_remove, "clear": cmd_clear, "open": cmd_open, "reveal": cmd_reveal, "copy": cmd_copy,
+        "settings": cmd_settings, "version": cmd_version,
+    }
+    if cmd in ("-h", "--help", "help"):
+        print(__doc__.strip())
+        return 0
+    if cmd in table:
+        return table[cmd](rest)
+    return cmd_get(argv)  # snag URL [--as …]
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
