@@ -120,3 +120,9 @@ internet. Browser logins are only read when you turn that on, by yt-dlp, locally
 ## License
 
 MIT
+
+### Private download history
+
+Snag's state, jobs, thumbnail and temporary directories use mode `0700`; job JSON files containing download URLs use `0600`. Existing state permissions are tightened when the job list is loaded or a job is written. This does not change permissions on media saved in your download folder.
+
+Offline regression checks: `PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s tests`. Tests use temporary state and make no downloads.

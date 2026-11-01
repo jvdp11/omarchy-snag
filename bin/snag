@@ -246,10 +246,33 @@ def clipboard_text() -> str:
 # ---------------------------------------------------------------------------
 # Jobs
 
+def private_state() -> None:
+    """Keep URL/job histories private and migrate earlier installations."""
+    STATE.mkdir(parents=True, exist_ok=True, mode=0o700)
+    for directory in (STATE, JOBS, THUMBS, TMP):
+        try:
+            directory.chmod(0o700)
+        except FileNotFoundError:
+            pass
+    for job in JOBS.glob("*.json"):
+        try:
+            if not job.is_symlink():
+                job.chmod(0o600)
+        except FileNotFoundError:
+            pass  # Another worker or the UI pruned it.
+
+
 def write_json(path: Path, data, indent=None) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
+    private = path.is_relative_to(STATE)
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700 if private else 0o755)
+    if private:
+        private_state()
     tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
-    tmp.write_text(json.dumps(data, indent=indent, ensure_ascii=False) + "\n")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600 if private else 0o644)
+    with os.fdopen(fd, "w", encoding="utf-8") as output:
+        if private:
+            os.fchmod(output.fileno(), 0o600)
+        output.write(json.dumps(data, indent=indent, ensure_ascii=False) + "\n")
     os.replace(tmp, path)
 
 
@@ -758,6 +781,8 @@ def cmd_detect(args: list[str]) -> int:
 
 
 def listing() -> dict:
+    # Apply the permission migration even if no new job is created.
+    private_state()
     jobs = all_jobs()
     reap(jobs)
     keys = ("id", "url", "site", "kind", "as", "state", "percent", "speed", "eta", "title", "uploader",
