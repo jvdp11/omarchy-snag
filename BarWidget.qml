@@ -2,6 +2,7 @@ import QtQuick
 import Quickshell
 import Quickshell.Io
 import qs.Commons
+import qs.Commons as Commons
 import qs.Ui
 
 // Snag bar pill + panel. State lives in Service.qml.
@@ -11,9 +12,9 @@ Panel {
   moduleName: "jvdp.snag"
 
   readonly property var svc: bar && bar.shell && bar.shell.serviceFor ? bar.shell.serviceFor("jvdp.snag") : null
-  readonly property color fg: bar ? bar.barForeground : Color.foreground
-  readonly property color accentColor: Color.accent
-  readonly property color urgentColor: bar ? bar.urgent : Color.urgent
+  readonly property color fg: bar && bar.barForeground ? bar.barForeground : Commons.Color.foreground
+  readonly property color accentColor: Commons.Color.accent
+  readonly property color urgentColor: bar && bar.urgent ? bar.urgent : Commons.Color.urgent
   readonly property color dim: Qt.darker(fg, 1.4)
   readonly property string fontFamily: bar ? bar.fontFamily : Style.font.family
   readonly property bool busy: !!svc && svc.activeCount > 0
@@ -21,6 +22,9 @@ Panel {
 
   readonly property var glyph: ({
     download: String.fromCodePoint(0xF01DA),
+    // The bar icon: a clipboard with an arrow, "grab what's on the clipboard".
+    // The plain download arrow read as "updates available" next to Omarchy's own icons.
+    bar: String.fromCodePoint(0xF0C56),
     folder: String.fromCodePoint(0xF024B),
     play: String.fromCodePoint(0xF040A),
     copy: String.fromCodePoint(0xF018F),
@@ -213,13 +217,13 @@ Panel {
           textFormat: Text.PlainText
           text: root.svc && root.svc.flash === "done" ? root.glyph.check
               : root.svc && root.svc.flash === "error" ? root.glyph.alert
-              : root.glyph.download
+              : root.glyph.bar
           color: root.busy || root.suggesting || (root.svc && root.svc.flash) ? root.urgentColor : root.fg
           font.family: button.fontFamily
           font.pixelSize: Style.font.icon
         }
 
-        // Progress fills the arrow from the bottom while downloading.
+        // Progress fills the icon from the bottom while downloading.
         Item {
           visible: root.busy
           anchors.bottom: parent.bottom
@@ -229,7 +233,7 @@ Panel {
           Text {
             anchors.bottom: parent.bottom
             textFormat: Text.PlainText
-            text: root.glyph.download
+            text: root.glyph.bar
             color: root.accentColor
             font.family: button.fontFamily
             font.pixelSize: Style.font.icon

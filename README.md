@@ -47,7 +47,7 @@ git clone https://github.com/jvdp11/omarchy-snag.git ~/.config/omarchy/plugins/j
 omarchy plugin enable jvdp.snag
 ```
 
-The download arrow shows up on the right of your bar. Then add the shortcuts to
+Its icon, a clipboard with an arrow, shows up on the right of your bar. Then add the shortcuts to
 `~/.config/hypr/bindings.lua`:
 
 ```lua
