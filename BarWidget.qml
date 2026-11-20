@@ -207,20 +207,26 @@ Panel {
       anchors.centerIn: parent
       spacing: Style.space(5)
 
+      // Sized like Omarchy's own bar icons: OpticalGlyph scales the glyph's ink,
+      // not its font box, to the bar's icon size, so no icon looks smaller for
+      // the empty space inside its glyph.
       Item {
+        id: iconBox
         anchors.verticalCenter: parent.verticalCenter
-        width: icon.implicitWidth
-        height: icon.implicitHeight
+        width: Style.bar.iconCanvas
+        height: Style.bar.iconCanvas
+        readonly property string current: root.svc && root.svc.flash === "done" ? root.glyph.check
+            : root.svc && root.svc.flash === "error" ? root.glyph.alert
+            : root.glyph.bar
 
-        Text {
+        OpticalGlyph {
           id: icon
-          textFormat: Text.PlainText
-          text: root.svc && root.svc.flash === "done" ? root.glyph.check
-              : root.svc && root.svc.flash === "error" ? root.glyph.alert
-              : root.glyph.bar
+          anchors.fill: parent
+          text: iconBox.current
+          fontFamily: button.fontFamily
+          fontSize: Style.bar.iconFont
+          paintedSize: Style.bar.iconSize
           color: root.busy || root.suggesting || (root.svc && root.svc.flash) ? root.urgentColor : root.fg
-          font.family: button.fontFamily
-          font.pixelSize: Style.font.icon
         }
 
         // Progress fills the icon from the bottom while downloading.
@@ -230,13 +236,15 @@ Panel {
           width: parent.width
           height: parent.height * (root.svc ? root.svc.progress : 0)
           clip: true
-          Text {
+          OpticalGlyph {
             anchors.bottom: parent.bottom
-            textFormat: Text.PlainText
+            width: iconBox.width
+            height: iconBox.height
             text: root.glyph.bar
+            fontFamily: button.fontFamily
+            fontSize: Style.bar.iconFont
+            paintedSize: Style.bar.iconSize
             color: root.accentColor
-            font.family: button.fontFamily
-            font.pixelSize: Style.font.icon
           }
         }
 
