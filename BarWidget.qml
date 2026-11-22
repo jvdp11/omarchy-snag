@@ -12,7 +12,9 @@ Panel {
   moduleName: "jvdp.snag"
 
   readonly property var svc: bar && bar.shell && bar.shell.serviceFor ? bar.shell.serviceFor("jvdp.snag") : null
-  readonly property color fg: bar && bar.barForeground ? bar.barForeground : Commons.Color.foreground
+  // Panel content takes the theme's text colour; barForeground (dark over a
+  // light wallpaper on a transparent bar) is only for the pill in the bar.
+  readonly property color fg: bar ? bar.foreground : Commons.Color.foreground
   readonly property color accentColor: Commons.Color.accent
   readonly property color urgentColor: bar && bar.urgent ? bar.urgent : Commons.Color.urgent
   readonly property color dim: Qt.darker(fg, 1.4)
@@ -226,7 +228,7 @@ Panel {
           fontFamily: button.fontFamily
           fontSize: Style.bar.iconFont
           paintedSize: Style.bar.iconSize
-          color: root.busy || root.suggesting || (root.svc && root.svc.flash) ? root.urgentColor : root.fg
+          color: root.busy || root.suggesting || (root.svc && root.svc.flash) ? root.urgentColor : root.barForeground
         }
 
         // Progress fills the icon from the bottom while downloading.
