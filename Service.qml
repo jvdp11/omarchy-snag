@@ -113,16 +113,17 @@ Item {
     if (info.url === clip.url) return
     clip = info
     // The link already there when the shell started is not a new copy.
-    if (!first && clipboardMode === "auto" && info.known && !isActive(info.url)) grab(info.url, "")
+    if (!first && clipboardMode === "auto" && info.known && info.auto && !isActive(info.url)) grab(info.url, "")
   }
 
   // ---- Actions ---------------------------------------------------------------
   function run(args) { Quickshell.execDetached([root.bin].concat(args)) }
 
   function grab(url, saveAs) {
-    var args = []
-    if (url) args.push(url)
+    // Explicit subcommand and "--": the text is a link, never a snag command or option.
+    var args = ["get"]
     if (saveAs) args.push("--as", saveAs)
+    if (url) args.push("--", url)
     run(args)
     if (url && url === clip.url) dismissedUrl = url
   }

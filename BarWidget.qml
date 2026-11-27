@@ -78,7 +78,8 @@ Panel {
 
   function snagField() {
     if (!svc) return
-    var url = fieldInfo.url || fieldUrl.trim()
+    // The field itself, not the debounced detect result, which can lag a fresh paste.
+    var url = fieldUrl.trim()
     if (!url) return
     svc.grab(url, saveAs)
     fieldUrl = ""

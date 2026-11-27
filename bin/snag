@@ -226,9 +226,10 @@ def detect(text: str) -> dict:
     ext = os.path.splitext(path.lower())[1]
     site, is_post = site_for(host, path)
     if ext in DIRECT_EXT:
-        return {"url": url, "site": site or host, "kind": "gif" if ext in (".gif", ".gifv") else "file", "known": True}
+        # "auto": clipboard auto mode only trusts a recognised site, not any host ending in .mp4.
+        return {"url": url, "site": site or host, "kind": "gif" if ext in (".gif", ".gifv") else "file", "known": True, "auto": bool(site)}
     if site:
-        return {"url": normalize(url, site), "site": site, "kind": "post" if is_post else "page", "known": is_post}
+        return {"url": normalize(url, site), "site": site, "kind": "post" if is_post else "page", "known": is_post, "auto": is_post}
     return {"url": url, "site": host, "kind": "page", "known": False}
 
 
@@ -727,7 +728,10 @@ def cmd_get(args: list[str]) -> int:
     save_as, force, quiet, url = s["saveAs"], False, False, ""
     it = iter(args)
     for a in it:
-        if a == "--as":
+        if a == "--":
+            url = next(it, "")  # everything after is the link, whatever it looks like
+            break
+        elif a == "--as":
             save_as = next(it, "")
         elif a.startswith("--as="):
             save_as = a[5:]
@@ -800,7 +804,15 @@ def signature() -> tuple:
         entries = list(os.scandir(JOBS))
     except OSError:
         return ()
-    return tuple(sorted((e.name, e.stat().st_mtime_ns) for e in entries if e.name.endswith(".json")))
+    sig = []
+    for e in entries:
+        if not e.name.endswith(".json"):
+            continue
+        try:
+            sig.append((e.name, e.stat().st_mtime_ns))
+        except OSError:
+            pass  # vanished mid-scan
+    return tuple(sorted(sig))
 
 
 def cmd_list(args: list[str]) -> int:
