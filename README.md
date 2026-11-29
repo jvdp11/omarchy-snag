@@ -12,7 +12,7 @@ extensions, no sketchy download sites, no right-click-save-as that gives you a
   <img src="assets/panel.png" alt="The Snag panel: a link field, Video / GIF / Audio, and recent downloads with thumbnails" width="420">
 </p>
 
-## What it does
+## Features
 
 - **One shortcut.** `Super + Alt + D` downloads the link on your clipboard. A
   notification says when it's done, with *Open*, *Show in folder* and *Copy*.
@@ -37,18 +37,25 @@ X / Twitter, YouTube, Instagram, TikTok, Reddit, Bluesky, Threads, Facebook,
 Vimeo, Twitch clips, Streamable, Imgur, Giphy, Tenor, LinkedIn, Tumblr and
 [many more](https://github.com/yt-dlp/yt-dlp/blob/master/supportedsites.md).
 
+## Requirements
+
+| Needs | Ships with Omarchy |
+|---|---|
+| `yt-dlp`, `ffmpeg` (with `ffprobe`) | yes |
+| `wl-clipboard` (`wl-paste`, `wl-copy`) | yes |
+| `python3` | yes |
+| `xdg-user-dir` (finds your Downloads folder), `xdg-open` | yes |
+| `notify-send`, `gdbus` (notifications, *Show in folder*) | yes |
+| `zenity` (the *Browse* button for the download folder) | no: `omarchy pkg add zenity` |
+
 ## Install
 
-Needs `yt-dlp`, `ffmpeg` and `wl-clipboard` (all part of Omarchy) and `zenity`
-for picking a folder (`omarchy pkg add zenity`).
-
 ```bash
-git clone https://github.com/jvdp11/omarchy-snag.git ~/.config/omarchy/plugins/jvdp.snag
-omarchy plugin enable jvdp.snag
+omarchy plugin add https://github.com/jvdp11/omarchy-snag --enable
 ```
 
-Its icon, a clipboard with an arrow, shows up on the right of your bar. Then add the shortcuts to
-`~/.config/hypr/bindings.lua`:
+Its icon, a clipboard with an arrow, shows up on the right of your bar. Then add
+the shortcuts to `~/.config/hypr/bindings.lua`:
 
 ```lua
 o.bind("SUPER + ALT + D", "Snag clipboard video", os.getenv("HOME") .. "/.config/omarchy/plugins/jvdp.snag/bin/snag")
@@ -61,11 +68,11 @@ o.bind("SUPER + SHIFT + ALT + D", "Snag panel", "omarchy-shell shell toggle jvdp
 |---|---|
 | `Super + Alt + D` | Download the link on the clipboard |
 | `Super + Shift + Alt + D` | Open the panel |
-| Left click on the arrow | Open the panel: paste a link, pick Video / GIF / Audio, press *Snag* or Enter |
+| Left click on the icon | Open the panel: paste a link, pick Video / GIF / Audio, press *Snag* or Enter |
 | Right click | Download the link on the clipboard |
 | Middle click | Open the download folder |
 
-While a download runs, the arrow fills up and shows the percentage.
+While a download runs, the icon fills up and shows the percentage.
 
 ## Settings
 
@@ -79,25 +86,50 @@ In the panel's *Settings* tab, stored in `~/.config/omarchy/omarchy-snag.json`:
 | Quality | Highest resolution: best, 4K, 1440, 1080 (default), 720, 480 |
 | Format | *MP4* (H.264 + AAC, plays everywhere) or *Original* (VP9, AV1… whatever is best) |
 | GIF width / frames | Size and frame rate of the GIFs |
-| Then | After a download: nothing, copy the file, copy its path, or show it in the folder |
+| Then | After a download (`afterDownload`): nothing, copy the file, copy its path, open it, or show it in the folder |
 | Copied links | *Ignore*, *Suggest* (the dot), or *Snag right away*: every post link you copy is downloaded |
-| Browser login | Use Chromium's, Brave's, Chrome's, Firefox's or Vivaldi's login for posts you only see when logged in |
+| Browser login | Use the login of Chromium, Brave, Chrome, Firefox, Vivaldi, Edge or Opera for posts you only see when logged in |
 | Notifications | When a download starts, finishes or fails |
+
+Two settings are not in the panel, only in the JSON file or `snag settings set`:
+
+| Key | Default | |
+|---|---|---|
+| `filename` | `%(title).80B [%(id)s].%(ext)s` | A yt-dlp output template; it must contain `%(ext)s` and no `/` |
+| `keep` | `50` | How many downloads the list remembers (5 to 500) |
 
 ## Command line
 
-Everything the panel does, `bin/snag` does too. Link it into your `PATH` if you
-like: `ln -s ~/.config/omarchy/plugins/jvdp.snag/bin/snag ~/.local/bin/snag`.
+Everything the panel does, `bin/snag` does too. The examples use `snag` as if it
+were on your `PATH`; to make it so:
+`ln -s ~/.config/omarchy/plugins/jvdp.snag/bin/snag ~/.local/bin/snag`.
 
 ```bash
 snag                              # the link on the clipboard
 snag https://x.com/…/status/…     # a link
 snag --as gif URL                 # video | gif | audio
-snag list                         # downloads, as JSON
+snag --force URL                  # download again even if you already have it
+snag detect "text with a link"    # what kind of link it is, as JSON
+snag list [--watch]               # downloads, as JSON
 snag cancel | retry | open | reveal | copy ID
+snag copy --path ID               # copy the file's path instead of the file
+snag reveal --folder              # open the download folder
+snag remove [--delete] ID         # forget a download; --delete removes the file too
+snag clear                        # forget finished downloads (files stay)
+snag settings [get [KEY] | set KEY VALUE]
 snag settings set quality 720
-omarchy-shell jvdp.snag grab URL  # through the bar
+snag version
 ```
+
+Through the bar (`omarchy-shell jvdp.snag <method>`):
+
+| Method | |
+|---|---|
+| `grab URL` | Download a link |
+| `grabAs URL KIND` | Same, as `video`, `gif` or `audio` |
+| `grabClipboard` | Download the link on the clipboard |
+| `openFolder` | Open the download folder |
+| `status` | Progress, clipboard link and folder, as JSON |
 
 ## When a download fails
 
@@ -113,16 +145,47 @@ starts a background process for it, which runs yt-dlp (and ffmpeg for GIFs and
 thumbnails) and keeps the job file up to date. The bar only watches those files,
 so downloads carry on when the shell restarts.
 
-**Privacy:** copied text is checked for a link on your machine and never stored.
+## Privacy
+
+Copied text is checked for a link on your machine and never stored.
 Thumbnails are made from the downloaded file, so the panel loads nothing from the
 internet. Browser logins are only read when you turn that on, by yt-dlp, locally.
 
+Snag's state, jobs, thumbnail and temporary folders are `0700`, and the job files,
+which hold the download URLs, are `0600`. Existing permissions are tightened when
+the job list is loaded or a job is written. Media saved in your download folder is
+not touched.
+
+## Troubleshooting
+
+- **The shortcut does nothing.** Check the bindings in
+  `~/.config/hypr/bindings.lua` and that the plugin is enabled.
+- **"yt-dlp is not installed".** `omarchy pkg add yt-dlp`.
+- **Browse does nothing.** It needs `zenity`: `omarchy pkg add zenity`.
+- **No notifications.** They need a notification daemon and `notify-send`, and
+  *Notifications* on in the settings.
+
+## Remove
+
+```bash
+omarchy plugin remove jvdp.snag
+rm -r ~/.local/state/omarchy-snag        # jobs, thumbnails, temporary files
+rm ~/.config/omarchy/omarchy-snag.json   # settings
+rm ~/.local/bin/snag                     # only if you made the symlink
+```
+
+Also delete the two `o.bind(...)` lines for Snag from
+`~/.config/hypr/bindings.lua`. Downloaded files stay in your download folder.
+
+## Develop
+
+Clone the repo anywhere and run the tests from its folder. They use temporary
+state and make no downloads.
+
+```bash
+PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s tests
+```
+
 ## License
 
-MIT
-
-### Private download history
-
-Snag's state, jobs, thumbnail and temporary directories use mode `0700`; job JSON files containing download URLs use `0600`. Existing state permissions are tightened when the job list is loaded or a job is written. This does not change permissions on media saved in your download folder.
-
-Offline regression checks: `PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s tests`. Tests use temporary state and make no downloads.
+MIT, see [LICENSE](LICENSE).
