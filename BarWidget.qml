@@ -824,7 +824,7 @@ Panel {
           radius: height / 2
           color: root.accentColor
           width: Math.max(height, parent.width * Math.min(1, (Number(row.job.percent) || 0) / 100))
-          Behavior on width { NumberAnimation { duration: 250; easing.type: Easing.OutCubic } }
+          Behavior on width { NumberAnimation { duration: Style.duration(250); easing.type: Easing.Bezier; easing.bezierCurve: Style.easeOut } }
         }
       }
 
