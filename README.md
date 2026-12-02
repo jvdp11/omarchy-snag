@@ -46,7 +46,7 @@ Vimeo, Twitch clips, Streamable, Imgur, Giphy, Tenor, LinkedIn, Tumblr and
 | `python3` | yes |
 | `xdg-user-dir` (finds your Downloads folder), `xdg-open` | yes |
 | `notify-send`, `gdbus` (notifications, *Show in folder*) | yes |
-| `zenity` (the *Browse* button for the download folder) | no: `omarchy pkg add zenity` |
+| `zenity` (the *Browse* button for the download folder) | no: install the `zenity` package |
 
 ## Install
 
@@ -160,8 +160,8 @@ not touched.
 
 - **The shortcut does nothing.** Check the bindings in
   `~/.config/hypr/bindings.lua` and that the plugin is enabled.
-- **"yt-dlp is not installed".** `omarchy pkg add yt-dlp`.
-- **Browse does nothing.** It needs `zenity`: `omarchy pkg add zenity`.
+- **"yt-dlp is not installed".** Install the `yt-dlp` package; Omarchy normally ships it.
+- **Browse does nothing.** It needs the `zenity` package installed.
 - **No notifications.** They need a notification daemon and `notify-send`, and
   *Notifications* on in the settings.
 

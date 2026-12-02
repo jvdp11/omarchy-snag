@@ -500,7 +500,7 @@ class Worker:
         except OSError as e:
             return self.fail(f"Can't write to {out_dir}: {e.strerror}")
         if not shutil.which("yt-dlp"):
-            return self.fail("yt-dlp is not installed (omarchy pkg add yt-dlp)")
+            return self.fail("yt-dlp is not installed (install the yt-dlp package)")
 
         self.save(force=True, state="downloading", pid=os.getpid(), percent=0, error="", files=[], size=0, thumb="", finished=0)
         # GIFs are made from a video downloaded next to the job, then converted.
