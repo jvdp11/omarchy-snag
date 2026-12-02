@@ -9,7 +9,7 @@ extensions, no sketchy download sites, no right-click-save-as that gives you a
 `.webp`.
 
 <p align="center">
-  <img src="assets/panel.png" alt="The Snag panel: a link field, Video / GIF / Audio, and recent downloads with thumbnails" width="420">
+  <img src="preview.png" alt="The Snag panel: a link field, Video / GIF / Audio, and recent downloads with thumbnails" width="420">
 </p>
 
 ## Features

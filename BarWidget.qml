@@ -72,7 +72,7 @@ Panel {
   function tooltip() {
     if (!svc) return "Snag"
     if (busy) return "Snagging " + svc.activeCount + (svc.activeCount === 1 ? " download" : " downloads") + " · " + Math.round(svc.progress * 100) + "%"
-    if (suggesting) return "Right-click to snag the " + svc.clip.site + " link on the clipboard"
+    if (suggesting) return "Right-click to snag the " + svc.clipLink.site + " link on the clipboard"
     return "Snag a video from a link · right-click: the link on the clipboard"
   }
 

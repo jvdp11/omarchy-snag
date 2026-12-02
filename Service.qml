@@ -91,13 +91,13 @@ Item {
 
   // ---- The clipboard ---------------------------------------------------------
   readonly property var noLink: ({ url: "", site: "", kind: "none", known: false })
-  property var clip: noLink
+  property var clipLink: noLink
   property bool clipPrimed: false
   property string dismissedUrl: ""
   readonly property string clipboardMode: setting("clipboard")
   // A post link on the clipboard that hasn't been snagged yet.
-  readonly property bool hasSuggestion: clipboardMode === "suggest" && clip.known && clip.url !== dismissedUrl
-                                       && !hasDownloaded(clip.url) && !isActive(clip.url)
+  readonly property bool hasSuggestion: clipboardMode === "suggest" && clipLink.known && clipLink.url !== dismissedUrl
+                                       && !hasDownloaded(clipLink.url) && !isActive(clipLink.url)
 
   function isActive(url) {
     for (var i = 0; i < activeJobs.length; i++) if (activeJobs[i].url === url) return true
@@ -110,8 +110,8 @@ Item {
     if (!info || typeof info.url !== "string") return
     var first = !clipPrimed
     clipPrimed = true
-    if (info.url === clip.url) return
-    clip = info
+    if (info.url === clipLink.url) return
+    clipLink = info
     // The link already there when the shell started is not a new copy.
     if (!first && clipboardMode === "auto" && info.known && info.auto && !isActive(info.url)) grab(info.url, "")
   }
@@ -125,10 +125,10 @@ Item {
     if (saveAs) args.push("--as", saveAs)
     if (url) args.push("--", url)
     run(args)
-    if (url && url === clip.url) dismissedUrl = url
+    if (url && url === clipLink.url) dismissedUrl = url
   }
   function grabClipboard(saveAs) { grab("", saveAs) }
-  function dismissSuggestion() { dismissedUrl = clip.url }
+  function dismissSuggestion() { dismissedUrl = clipLink.url }
   function cancel(id) { run(["cancel", id]) }
   function retry(id) { run(["retry", id]) }
   function remove(id, deleteFile) { run(deleteFile ? ["remove", id, "--delete"] : ["remove", id]) }
@@ -166,7 +166,7 @@ Item {
     command: ["wl-paste", "--type", "text", "--watch", root.bin, "detect", "--stdin"]
     running: root.clipboardMode !== "off"
     stdout: SplitParser { onRead: function(line) { root.onClipboard(line) } }
-    onRunningChanged: if (!running) { root.clipPrimed = false; root.clip = root.noLink }
+    onRunningChanged: if (!running) { root.clipPrimed = false; root.clipLink = root.noLink }
     onExited: if (root.clipboardMode !== "off") restartClip.start()
   }
   Timer { id: restartClip; interval: 3000; onTriggered: clipProc.running = root.clipboardMode !== "off" }
@@ -205,7 +205,7 @@ Item {
     function grabClipboard(): void { root.grabClipboard("") }
     function openFolder(): void { root.openFolder() }
     function status(): string {
-      return JSON.stringify({ active: root.activeCount, progress: root.progress, clipboard: root.clip, folder: root.folder })
+      return JSON.stringify({ active: root.activeCount, progress: root.progress, clipboard: root.clipLink, folder: root.folder })
     }
   }
 }
