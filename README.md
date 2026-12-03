@@ -89,7 +89,11 @@ In the panel's *Settings* tab, stored in `~/.config/omarchy/omarchy-snag.json`:
 | Then | After a download (`afterDownload`): nothing, copy the file, copy its path, open it, or show it in the folder |
 | Copied links | *Ignore*, *Suggest* (the dot), or *Snag right away*: every post link you copy is downloaded |
 | Browser login | Use the login of Chromium, Brave, Chrome, Firefox, Vivaldi, Edge or Opera for posts you only see when logged in |
-| Notifications | When a download starts, finishes or fails |
+| Notifications | When a download starts, finishes or fails (a download stopped at a limit is always reported) |
+| Limits: Stop after (`maxMinutes`) | 2, 5 (default), 15, 30 or 60 minutes per download (1 to 240 from the command line) |
+| Limits: Stop at (`maxSizeMb`) | 250 MB, 500 MB, 1 GB (default), 2 GB or 4 GB per download (50 MB to 32 GB) |
+| Limits: Keep free on disk (`minFreeGb`) | 1, 2 (default), 5 or 10 GB (1 to 100) |
+| Limits: At the same time (`parallel`) | 1 to 4 downloads at once (default 2) |
 
 Two settings are not in the panel, only in the JSON file or `snag settings set`:
 
@@ -145,10 +149,13 @@ starts a background process for it, which runs yt-dlp (and ffmpeg for GIFs and
 thumbnails) and keeps the job file up to date. The bar only watches those files,
 so downloads carry on when the shell restarts.
 
-Two downloads run at a time and up to ten more wait their turn; past that, a new
-link is turned away until some finish. A download stops after two hours, at
-8 GB, or when the disk has less than 1 GB free. A GIF is made from at most the
-first 60 seconds of the video, may take up to 10 minutes and can be up to 100 MB.
+Downloads have limits, set under *Settings → Limits*: each one stops after
+5 minutes, at 1 GB, or when the disk has less than 2 GB free, and two run at a
+time while up to ten more wait their turn (past that, a new link is turned
+away). A download that reaches a limit is stopped, its partial file removed, and
+a notification says which limit it hit, with buttons to open the settings or
+retry. A GIF is made from at most the first 60 seconds of the video and stays
+under 100 MB.
 
 ## Privacy
 

@@ -23,7 +23,8 @@ Item {
   readonly property var defaults: ({
     folder: "", perSite: false, saveAs: "video", quality: "1080", format: "compatible",
     gifWidth: 480, gifFps: 15, clipboard: "suggest", afterDownload: "nothing",
-    notify: true, cookies: "off", filename: "%(title).80B [%(id)s].%(ext)s", keep: 50
+    notify: true, cookies: "off", filename: "%(title).80B [%(id)s].%(ext)s", keep: 50,
+    maxMinutes: 5, maxSizeMb: 1024, minFreeGb: 2, parallel: 2
   })
   property var settings: defaults
   property string defaultFolder: home + "/Downloads"
@@ -196,6 +197,9 @@ Item {
 
   Timer { id: flashTimer; interval: 2500; onTriggered: root.flash = "" }
 
+  // The panel opens on Settings, where the limits are (from the "stopped at a limit" notification).
+  signal limitsRequested()
+
   // omarchy-shell jvdp.snag <method> [args]
   IpcHandler {
     target: "jvdp.snag"
@@ -204,6 +208,7 @@ Item {
     function grabAs(url: string, saveAs: string): void { root.grab(url, saveAs) }
     function grabClipboard(): void { root.grabClipboard("") }
     function openFolder(): void { root.openFolder() }
+    function showLimits(): void { root.limitsRequested() }
     function status(): string {
       return JSON.stringify({ active: root.activeCount, progress: root.progress, clipboard: root.clipLink, folder: root.folder })
     }

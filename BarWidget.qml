@@ -50,6 +50,7 @@ Panel {
   ]
 
   property string tab: "snag"
+  property string openTab: ""  // the tab the next open lands on, instead of Snag
   property string saveAs: "video"
   property string fieldUrl: ""
   property var fieldInfo: ({ url: "", site: "", kind: "none", known: false })
@@ -90,11 +91,21 @@ Panel {
   onOpenedChanged: {
     if (!opened || !svc) return
     saveAs = svc.setting("saveAs")
-    tab = "snag"
+    tab = openTab || "snag"
+    openTab = ""
     clipPeek.running = true
   }
 
   onFieldUrlChanged: detectTimer.restart()
+
+  Connections {
+    target: root.svc
+    function onLimitsRequested() {
+      if (root.opened) { root.tab = "settings"; return }
+      root.openTab = "settings"
+      root.open()
+    }
+  }
 
   Timer {
     id: detectTimer
@@ -671,6 +682,68 @@ Panel {
               accent: root.accentColor
               fontFamily: root.fontFamily
               onClicked: root.svc.setSetting("notify", !root.svc.setting("notify"))
+            }
+          }
+
+          PanelSeparator { foreground: root.fg }
+
+          Column {
+            width: parent.width
+            spacing: Style.space(10)
+            PanelSectionHeader { text: "LIMITS"; foreground: root.fg; fontFamily: root.fontFamily }
+
+            SettingRow {
+              label: "Stop after"
+              ButtonGroup {
+                options: [{ value: "2", label: "2 min" }, { value: "5", label: "5" }, { value: "15", label: "15" },
+                          { value: "30", label: "30" }, { value: "60", label: "60" }]
+                value: root.svc ? String(root.svc.setting("maxMinutes")) : "5"
+                foreground: root.fg; accent: root.accentColor; fontFamily: root.fontFamily; fontSize: Style.font.caption
+                focusable: false
+                onChanged: function(v) { root.svc.setSetting("maxMinutes", Number(v)) }
+              }
+            }
+            SettingRow {
+              label: "Stop at"
+              ButtonGroup {
+                options: [{ value: "250", label: "250 MB" }, { value: "500", label: "500 MB" }, { value: "1024", label: "1 GB" },
+                          { value: "2048", label: "2 GB" }, { value: "4096", label: "4 GB" }]
+                value: root.svc ? String(root.svc.setting("maxSizeMb")) : "1024"
+                foreground: root.fg; accent: root.accentColor; fontFamily: root.fontFamily; fontSize: Style.font.caption
+                focusable: false
+                onChanged: function(v) { root.svc.setSetting("maxSizeMb", Number(v)) }
+              }
+            }
+            SettingRow {
+              label: "Keep free on disk"
+              ButtonGroup {
+                options: [{ value: "1", label: "1 GB" }, { value: "2", label: "2 GB" }, { value: "5", label: "5 GB" }, { value: "10", label: "10 GB" }]
+                value: root.svc ? String(root.svc.setting("minFreeGb")) : "2"
+                foreground: root.fg; accent: root.accentColor; fontFamily: root.fontFamily; fontSize: Style.font.caption
+                focusable: false
+                onChanged: function(v) { root.svc.setSetting("minFreeGb", Number(v)) }
+              }
+            }
+
+            SettingRow {
+              label: "At the same time"
+              ButtonGroup {
+                options: [{ value: "1", label: "1" }, { value: "2", label: "2" }, { value: "3", label: "3" }, { value: "4", label: "4" }]
+                value: root.svc ? String(root.svc.setting("parallel")) : "2"
+                foreground: root.fg; accent: root.accentColor; fontFamily: root.fontFamily; fontSize: Style.font.caption
+                focusable: false
+                onChanged: function(v) { root.svc.setSetting("parallel", Number(v)) }
+              }
+            }
+
+            Caption {
+              width: parent.width
+              wrapMode: Text.WordWrap
+              font.bold: false
+              font.letterSpacing: 0
+              text: "A download that reaches a limit is stopped, its partial file removed, and you get a notification. "
+                  + "Up to 10 more wait their turn; past that a new link is turned away. "
+                  + "GIFs use the first 60 seconds of a video and stay under 100 MB."
             }
           }
 
