@@ -154,8 +154,11 @@ Downloads have limits, set under *Settings → Limits*: each one stops after
 time while up to ten more wait their turn (past that, a new link is turned
 away). A download that reaches a limit is stopped, its partial file removed, and
 a notification says which limit it hit, with buttons to open the settings or
-retry. A GIF is made from at most the first 60 seconds of the video and stays
-under 100 MB.
+retry. A GIF is made from at most the first 60 seconds of the video, and all
+the GIFs from one link stay under 100 MB together. The ffmpeg runs Snag starts
+itself (GIFs, thumbnails) are limited to 2 GB of memory, and everything a
+download starts stops with it: a canceled or stopped download leaves no partial
+files and no processes behind.
 
 ## Privacy
 

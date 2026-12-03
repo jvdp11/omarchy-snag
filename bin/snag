@@ -47,6 +47,9 @@ SLOTS = STATE / "slots"
 MAX_WAITING = 10                 # downloads waiting for a slot; more are refused
 GIF_MAX_SECONDS = 60             # of video turned into a GIF
 GIF_MAX_BYTES = 100 * 1024**2
+FFMPEG_MEMORY = 2 * 1024**3      # address space for each ffmpeg/ffprobe Snag runs itself
+NOTIFY_SLOTS = 2                 # notifications waiting for a click; more go out without buttons
+NOTIFY_WAIT = 120                # seconds one of them waits
 
 SAVE_AS = ("video", "gif", "audio")
 QUALITIES = ("best", "2160", "1440", "1080", "720", "480")
@@ -291,8 +294,11 @@ def write_json(path: Path, data, indent=None) -> None:
     os.replace(tmp, path)
 
 
+JOB_ID = re.compile(r"[0-9]{8}-[0-9]{6}-[0-9a-f]{4}")
+
+
 def job_path(jid: str) -> Path:
-    if not re.fullmatch(r"[0-9]{8}-[0-9]{6}-[0-9a-f]{4}", jid or ""):
+    if not JOB_ID.fullmatch(jid or ""):
         raise SystemExit(f"snag: no download '{jid}'")
     return JOBS / f"{jid}.json"
 
@@ -326,12 +332,56 @@ def worker_alive(job: dict) -> bool:
 
 
 def reap(jobs: list[dict]) -> None:
-    """Mark downloads whose worker died (reboot, kill) as failed."""
+    """Mark downloads whose worker died (reboot, kill) as failed, and remove their partial files."""
     now = time.time()
     for j in jobs:
-        if j.get("state") in ACTIVE and not worker_alive(j) and now - j.get("created", now) > 20:
-            j.update(state="error", error="Stopped before it finished", finished=now)
-            write_json(job_path(j["id"]), j)
+        if j.get("state") not in ACTIVE or worker_alive(j):
+            continue
+        # Read again now that the worker is known to be gone: it may have finished since.
+        j = read_job(j["id"])
+        if not j or j.get("state") not in ACTIVE or worker_alive(j) or now - j.get("created", now) <= 20:
+            continue
+        kill_job_processes(j)
+        j.update(state="error", error="Stopped before it finished", finished=now, pid=0)
+        write_json(job_path(j["id"]), j)
+        clean_tmp(j)
+    # Work folders no live download owns (a worker killed outright leaves its own behind).
+    # The job is read again here: one may have started since the list above was read.
+    try:
+        folders = list(TMP.iterdir())
+    except OSError:
+        folders = []
+    for d in folders:
+        if JOB_ID.fullmatch(d.name):
+            j = read_job(d.name)
+            if j and j.get("state") in ACTIVE:
+                continue
+        shutil.rmtree(d, ignore_errors=True)
+
+
+def clean_tmp(job: dict) -> None:
+    """Remove a download's work folder(s): in the state folder, or beside the output."""
+    jid = job.get("id") or ""
+    if not JOB_ID.fullmatch(jid):
+        return
+    shutil.rmtree(TMP / jid, ignore_errors=True)
+    t = job.get("tmp")
+    if isinstance(t, str) and Path(t).name == f".snag-{jid}":
+        shutil.rmtree(t, ignore_errors=True)
+
+
+def same_disk(a: Path, b: Path) -> bool:
+    try:
+        return os.stat(a).st_dev == os.stat(b).st_dev
+    except OSError:
+        return False
+
+
+def work_dir(jid: str, out_dir: Path) -> Path:
+    """Where a download is written before it is moved into place: on the same file system
+    as the output, so that move is a rename and never needs room for a second copy."""
+    TMP.mkdir(parents=True, exist_ok=True, mode=0o700)
+    return TMP / jid if same_disk(TMP, out_dir) else out_dir / f".snag-{jid}"
 
 
 def prune(keep: int) -> None:
@@ -446,6 +496,89 @@ def take_slot(canceled) -> int | None:
         time.sleep(1)
 
 
+def notifier_slot() -> int | None:
+    """One of NOTIFY_SLOTS locks for a notification that waits for a click, or None."""
+    private_state()
+    SLOTS.mkdir(parents=True, exist_ok=True, mode=0o700)
+    for i in range(NOTIFY_SLOTS):
+        fd = os.open(SLOTS / f"notify-{i}.lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return fd
+        except BlockingIOError:
+            os.close(fd)
+    return None
+
+
+def notice(kind: str, jid: str) -> bool:
+    """Show a notification with buttons from a helper that holds a notifier slot while it waits.
+    False when all slots are taken: the caller sends one without buttons instead."""
+    fd = notifier_slot()
+    if fd is None:
+        return False
+    try:
+        subprocess.Popen([sys.executable, os.path.realpath(__file__), kind, jid],
+                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                         start_new_session=True, pass_fds=(fd,))
+    except OSError:
+        return False
+    finally:
+        os.close(fd)  # the helper's copy keeps the lock until it exits
+    return True
+
+
+def die_with_parent() -> None:
+    """In the child before exec: killed when the worker dies, however it dies."""
+    try:
+        import ctypes
+        ctypes.CDLL(None, use_errno=True).prctl(1, signal.SIGKILL)  # PR_SET_PDEATHSIG
+    except Exception:
+        pass
+
+
+def media_tool_limits() -> None:
+    """In an ffmpeg/ffprobe child: dies with the worker and can't use more than FFMPEG_MEMORY,
+    whatever frame size a source claims (a huge frame fails instead of exhausting memory)."""
+    die_with_parent()
+    import resource
+    resource.setrlimit(resource.RLIMIT_AS, (FFMPEG_MEMORY, FFMPEG_MEMORY))
+
+
+def kill_job_processes(job: dict) -> None:
+    """Kill what a dead worker left running: processes in its yt-dlp's group that are
+    working on this job (its id is in their command line), so a reused pid is never hit."""
+    pgid, jid = job.get("pgid"), (job.get("id") or "").encode()
+    if not isinstance(pgid, int) or pgid <= 1 or not jid:
+        return
+    for d in Path("/proc").iterdir():
+        if not d.name.isdigit():
+            continue
+        try:
+            stat = (d / "stat").read_text()
+            if int(stat.rsplit(")", 1)[1].split()[2]) != pgid:
+                continue
+            if jid in (d / "cmdline").read_bytes():
+                os.kill(int(d.name), signal.SIGKILL)
+        except (OSError, ValueError, IndexError):
+            continue
+
+
+def notify_busy(why: str) -> None:
+    """At most one "busy" notification a minute, however many links arrive."""
+    stamp = STATE / "busy.stamp"
+    try:
+        if time.time() - stamp.stat().st_mtime < 60:
+            return
+    except OSError:
+        pass
+    try:
+        private_state()
+        stamp.touch()
+    except OSError:
+        pass
+    notify([], "Snag is busy", why)
+
+
 def dir_size(path: Path) -> int:
     total = 0
     for root, _, names in os.walk(path):
@@ -557,6 +690,17 @@ class Worker:
         self.last_write = 0.0
         self.proc: subprocess.Popen | None = None
         self.limit = ""
+        self.slot: int | None = None
+        self.files: list[str] = []      # what yt-dlp reported as finished
+        self.outputs: list[str] = []    # files this job put in the download folder
+        self.partial: Path | None = None  # a GIF being written
+        self.deadline = 0.0             # time.monotonic() by which the whole download must be done
+        self.gif_bytes = 0
+
+    def release_slot(self) -> None:
+        if self.slot is not None:
+            os.close(self.slot)
+            self.slot = None
 
     def canceled(self) -> bool:
         cur = read_job(self.jid)
@@ -568,6 +712,7 @@ class Worker:
         if not force and now - self.last_write < 0.25:
             return
         if self.canceled():
+            self.abort()
             raise SystemExit(0)
         self.last_write = now
         write_json(job_path(self.jid), self.job)
@@ -576,30 +721,42 @@ class Worker:
         if not self.job:
             return
         signal.signal(signal.SIGTERM, lambda *_: self.stop())
+        try:
+            self.download()
+        finally:
+            self.kill_proc()  # whatever happened, yt-dlp does not outlive this
+
+    def download(self) -> None:
         o = self.job["options"]
         out_dir = Path(o["folder"])
         if o["perSite"]:
             out_dir = out_dir / safe_dir_name(self.job["site"])
-        tmp_dir = TMP / self.jid
         gif = self.job["as"] == "gif"
         try:
             out_dir.mkdir(parents=True, exist_ok=True)
-            tmp_dir.mkdir(parents=True, exist_ok=True)
+            tmp_dir = work_dir(self.jid, out_dir)
+            tmp_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
         except OSError as e:
             return self.fail(f"Can't write to {out_dir}: {e.strerror}")
+        self.job["tmp"] = str(tmp_dir)
         if not shutil.which("yt-dlp"):
             return self.fail("yt-dlp is not installed (install the yt-dlp package)")
 
         self.save(force=True, pid=os.getpid())  # waiting, alive
-        if take_slot(self.canceled) is None:
+        self.slot = take_slot(self.canceled)
+        if self.slot is None:
             return
         self.save(force=True, state="downloading", pid=os.getpid(), percent=0, error="", files=[], size=0, thumb="", finished=0)
+        self.deadline = time.monotonic() + job_limits(self.job)[0]
         # GIFs are made from a video downloaded next to the job, then converted.
         dl_dir = tmp_dir / "video" if gif else out_dir
         cmd = ytdlp_command(self.job, dl_dir, tmp_dir, gif)
-        files, errors = [], []
+        files, errors = self.files, []
+        # Its own process group (so it and the ffmpeg it starts can be stopped together),
+        # killed with the worker, and the group recorded so a crash can be cleaned up too.
         self.proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, errors="replace", bufsize=1,
-                                     process_group=0)
+                                     process_group=0, preexec_fn=die_with_parent)
+        self.save(force=True, pgid=self.proc.pid)
         import threading
 
         w = threading.Thread(target=self.watch, args=(files, tmp_dir, out_dir), daemon=True)
@@ -637,80 +794,134 @@ class Worker:
                 )
             elif line.startswith("SNAGF "):
                 files.append(line[6:])
+                if not Path(line[6:]).is_relative_to(tmp_dir):
+                    self.outputs.append(line[6:])
         code = self.proc.wait()
         t.join(timeout=2)
         self.proc.stdout.close()
         self.proc.stderr.close()
         if self.canceled():
-            return
+            return self.abort()
         if self.limit:
-            for f in files:
-                if os.path.isfile(f) and not Path(f).is_relative_to(tmp_dir):
-                    os.unlink(f)
+            self.remove_outputs()
             return self.fail(self.limit, limit=True)
         files = [f for f in files if os.path.isfile(f)]
-        if code != 0 and not files:
+        if not files:  # also when yt-dlp exits 0 without saving anything
             return self.fail(friendly_error(errors, self.job))
 
         if gif:
             self.save(force=True, state="converting", percent=100, speed="", eta="")
             gifs = []
             for f in files:
-                g = self.to_gif(Path(f), out_dir, errors)
+                g = self.to_gif(Path(f), out_dir, tmp_dir, errors)
                 if g:
                     gifs.append(str(g))
+                if self.limit:
+                    break
+            if self.limit:
+                self.remove_outputs()
+                return self.fail(self.limit, limit=True)
             if not gifs:
                 return self.fail("Couldn't make a GIF: " + (errors[-1] if errors else "ffmpeg failed")[:120])
             files = gifs
-        shutil.rmtree(tmp_dir, ignore_errors=True)
+        clean_tmp(self.job)
 
         thumb = self.thumbnail(files[0]) if self.job["as"] != "audio" else ""
         size = sum(os.path.getsize(f) for f in files if os.path.exists(f))
         if not self.job.get("title"):
             self.job["title"] = Path(files[0]).stem
         self.save(force=True, state="done", percent=100, speed="", eta="", files=files, size=size, thumb=thumb, finished=time.time(), pid=0)
+        self.release_slot()  # the next download can start while this one is announced
         after(self.job)
-        if o["notify"]:
-            notify_done(self.job)
+        # From a helper, so this worker exits and frees its slot now.
+        if o["notify"] and not notice("_done", self.jid):
+            notify_done(self.job, buttons=False)
 
-    def to_gif(self, src: Path, out_dir: Path, errors: list[str]) -> Path | None:
+    def to_gif(self, src: Path, out_dir: Path, tmp_dir: Path, errors: list[str]) -> Path | None:
+        """One GIF, within what is left of this download's time and GIF budget."""
         o = self.job["options"]
         dest = unique(out_dir / (src.stem + ".gif"))
-        if src.suffix.lower() == ".gif":
-            shutil.move(str(src), dest)
-            return dest
-        w, fps = int(o["gifWidth"]), int(o["gifFps"])
-        vf = f"fps={fps},scale='min({w},iw)':-2:flags=lanczos,split[a][b];[a]palettegen=stats_mode=diff[p];[b][p]paletteuse=dither=sierra2_4a"
         max_time, max_bytes, min_free = job_limits(self.job)
-        cap = min(GIF_MAX_BYTES, max_bytes)
-        if disk_free(out_dir) < min_free:
-            errors.append(f"less than {min_free // 1024**3} GB left on the disk")
+        cap = min(GIF_MAX_BYTES, max_bytes) - self.gif_bytes  # for all of this download's GIFs together
+        if cap <= 0:
+            errors.append(f"its GIFs would be over {size_label(min(GIF_MAX_BYTES, max_bytes) // 1024**2)}")
             return None
-        cmd = ["ffmpeg", "-nostdin", "-v", "error", "-y", "-t", str(GIF_MAX_SECONDS), "-i", str(src),
-               "-vf", vf, "-loop", "0", "-fs", str(cap), str(dest)]
-        try:
-            r = subprocess.run(cmd, capture_output=True, text=True, timeout=max_time)
-        except subprocess.TimeoutExpired:
-            dest.unlink(missing_ok=True)
-            errors.append(f"it took longer than the {max_time // 60}-minute limit")
+        if src.suffix.lower() == ".gif":
+            # Already a GIF: moved as it is, after the same checks as everything else.
+            size = src.stat().st_size
+            if size > cap:
+                errors.append(f"it is over the {size_label(cap // 1024**2)} left for GIFs")
+                return None
+            if disk_free(out_dir) - (0 if same_disk(src.parent, out_dir) else size) < min_free:
+                errors.append(f"less than {min_free // 1024**3} GB would be left on the disk")
+                return None
+            self.partial = dest
+            shutil.move(str(src), dest)
+            return self.gif_done(dest)
+        if disk_free(out_dir) - cap < min_free:
+            errors.append(f"less than {min_free // 1024**3} GB would be left on the disk")
             return None
-        if r.returncode != 0 or not dest.exists():
-            dest.unlink(missing_ok=True)
-            errors += [l for l in r.stderr.splitlines() if l.strip()][-3:]
-            return None
-        if dest.stat().st_size >= cap:
-            dest.unlink(missing_ok=True)
-            errors.append(f"it would be over {size_label(cap // 1024**2)}; try a smaller GIF width")
-            return None
+        # Both sides capped before anything else holds frames: a tall or huge source stays small.
+        w, fps = int(o["gifWidth"]), int(o["gifFps"])
+        size = f"scale=w='min({w},iw)':h='min({w * 2},ih)':force_original_aspect_ratio=decrease:flags=lanczos"
+        palette = tmp_dir / "palette.png"
+        # Two passes (palette, then the GIF), so no pass keeps the whole clip in memory.
+        passes = [
+            ["ffmpeg", "-nostdin", "-v", "error", "-y", "-threads", "2", "-t", str(GIF_MAX_SECONDS), "-i", str(src),
+             "-vf", f"fps={fps},{size},palettegen=stats_mode=diff", str(palette)],
+            ["ffmpeg", "-nostdin", "-v", "error", "-y", "-threads", "2", "-t", str(GIF_MAX_SECONDS), "-i", str(src), "-i", str(palette),
+             "-lavfi", f"fps={fps},{size}[v];[v][1:v]paletteuse=dither=sierra2_4a", "-loop", "0", "-fs", str(cap), str(dest)],
+        ]
+        self.partial = dest
+        for cmd in passes:
+            left = self.deadline - time.monotonic()
+            if left <= 0:
+                self.limit = f"Stopped at the {max_time // 60}-minute limit"
+                break
+            try:
+                r = subprocess.run(cmd, capture_output=True, text=True, timeout=left, preexec_fn=media_tool_limits)
+            except subprocess.TimeoutExpired:
+                self.limit = f"Stopped at the {max_time // 60}-minute limit"
+                break
+            if r.returncode != 0:
+                errors += [l for l in r.stderr.splitlines() if l.strip()][-3:]
+                break
+        else:
+            if dest.exists() and dest.stat().st_size < cap:
+                return self.gif_done(dest)
+            if dest.exists():
+                errors.append(f"it would be over {size_label(cap // 1024**2)}; try a smaller GIF width")
+        dest.unlink(missing_ok=True)
+        self.partial = None
+        return None
+
+    def gif_done(self, dest: Path) -> Path:
+        self.partial = None
+        self.outputs.append(str(dest))
+        self.gif_bytes += dest.stat().st_size
         return dest
+
+    def remove_outputs(self) -> None:
+        """Delete what this download put in the download folder (a stop or cancel keeps nothing)."""
+        for f in self.outputs + ([str(self.partial)] if self.partial else []):
+            try:
+                os.unlink(f)
+            except OSError:
+                pass
+        self.outputs, self.partial = [], None
+
+    def abort(self) -> None:
+        """Canceled: stop everything and leave nothing behind."""
+        self.kill_proc()
+        self.remove_outputs()
+        self.release_slot()
+        clean_tmp(self.job)
 
     def watch(self, files: list[str], tmp_dir: Path, out_dir: Path) -> None:
         """Stop yt-dlp when the download runs too long, grows too big or the disk fills up."""
         max_time, max_bytes, min_free = job_limits(self.job)
-        o = self.job["options"]
-        start = time.monotonic()
         while self.proc and self.proc.poll() is None:
-            if time.monotonic() - start > max_time:
+            if time.monotonic() > self.deadline:
                 self.limit = f"Stopped at the {max_time // 60}-minute limit"
             elif dir_size(tmp_dir) + sum(os.path.getsize(f) for f in list(files)
                                         if os.path.isfile(f) and not Path(f).is_relative_to(tmp_dir)) > max_bytes:
@@ -744,27 +955,32 @@ class Worker:
         start = 0.0
         try:
             d = float(subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", f],
-                                     capture_output=True, text=True, timeout=10).stdout.strip() or 0)
+                                     capture_output=True, text=True, timeout=10, preexec_fn=media_tool_limits).stdout.strip() or 0)
             start = min(d * 0.15, 30.0) if d > 2 else 0.0
         except (ValueError, subprocess.SubprocessError, OSError):
             pass
         try:
-            subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-y", "-ss", f"{start:.2f}", "-i", f, "-frames:v", "1",
-                            "-vf", "thumbnail=30,scale=240:-2", str(out)], capture_output=True, timeout=30)
+            # Scaled down first: thumbnail= keeps 30 frames, which must be small ones.
+            subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-y", "-threads", "2", "-ss", f"{start:.2f}", "-i", f, "-frames:v", "1",
+                            "-vf", "scale=w='min(320,iw)':h='min(320,ih)':force_original_aspect_ratio=decrease,thumbnail=30",
+                            str(out)], capture_output=True, timeout=30, preexec_fn=media_tool_limits)
         except Exception:
             return ""
         return str(out) if out.exists() else ""
 
     def fail(self, msg: str, limit=False) -> None:
-        shutil.rmtree(TMP / self.jid, ignore_errors=True)
+        self.release_slot()
+        clean_tmp(self.job)
         self.save(force=True, state="error", error=msg, speed="", eta="", finished=time.time(), pid=0, limit=limit)
         if limit:
-            limit_notice(self.jid)  # always, whatever the notification setting
+            # Always told, whatever the notification setting.
+            if not notice("_limit", self.jid):
+                notify_limit(self.job, buttons=False)
         elif self.job["options"]["notify"]:
             notify(["--urgency=normal"], "Snag failed", msg)
 
     def stop(self) -> None:
-        self.kill_proc()
+        self.abort()
         raise SystemExit(0)
 
 
@@ -838,7 +1054,7 @@ def notify(extra: list[str], title: str, body: str, wait=False) -> str:
     cmd = ["notify-send", "--app-name=Snag", *extra, title, body]
     try:
         if wait:
-            return subprocess.run(cmd, capture_output=True, text=True, timeout=600).stdout.strip()
+            return subprocess.run(cmd, capture_output=True, text=True, timeout=NOTIFY_WAIT).stdout.strip()
         subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
     except Exception:
         pass
@@ -853,18 +1069,11 @@ def human_size(n: float) -> str:
     return ""
 
 
-def limit_notice(jid: str) -> None:
-    """Tell about a stopped download from its own process, so the worker's slot frees now."""
-    subprocess.Popen([sys.executable, os.path.realpath(__file__), "_limit", jid],
-                     stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                     start_new_session=True)
-
-
-def notify_limit(job: dict) -> None:
+def notify_limit(job: dict, buttons=True) -> None:
     what = job.get("title") or job.get("url") or ""
     body = f"{what}\n{job.get('error') or 'Stopped at a limit'}. The partial file is removed."
-    choice = notify(["--urgency=normal", "--action=limits=Change limits", "--action=retry=Retry"],
-                    "Snag stopped a download", body, wait=True)
+    extra = ["--urgency=normal"] + (["--action=limits=Change limits", "--action=retry=Retry"] if buttons else [])
+    choice = notify(extra, "Snag stopped a download", body, wait=buttons)
     if choice == "limits":
         try:
             subprocess.Popen(["omarchy-shell", "jvdp.snag", "showLimits"], stdin=subprocess.DEVNULL,
@@ -875,17 +1084,17 @@ def notify_limit(job: dict) -> None:
         cmd_retry([job["id"]])
 
 
-def notify_done(job: dict, again=False) -> None:
+def notify_done(job: dict, again=False, buttons=True) -> None:
     files = job["files"]
     name = os.path.basename(files[0])
     more = f" (+{len(files) - 1} more)" if len(files) > 1 else ""
     copied = {"copy-file": " · copied", "copy-path": " · path copied"}.get(job["options"].get("afterDownload"), "")
     body = f"{name}{more}\n{human_size(job.get('size') or 0)}{copied}"
     title = ("Already snagged" if again else "Snagged") + (f" from {job['site']}" if job.get("site") else "")
-    extra = ["--action=open=Open", "--action=reveal=Show in folder", "--action=copy=Copy"]
+    extra = ["--action=open=Open", "--action=reveal=Show in folder", "--action=copy=Copy"] if buttons else []
     if job.get("thumb"):
         extra.append(f"--icon={job['thumb']}")
-    choice = notify(extra, title, body, wait=True)
+    choice = notify(extra, title, body, wait=buttons)
     if choice == "open":
         open_file(files[0])
     elif choice == "reveal":
@@ -930,9 +1139,8 @@ def cmd_get(args: list[str]) -> int:
         prev = existing_download(info["url"], save_as)
         if prev:
             after(prev)
-            if not quiet and prev["options"].get("notify", True):
-                subprocess.Popen([sys.executable, os.path.realpath(__file__), "_notify", prev["id"]],
-                                 stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+            if not quiet and prev["options"].get("notify", True) and not notice("_notify", prev["id"]):
+                notify_done(prev, again=True, buttons=False)
             print(prev["id"])
             return 0
     JOBS.mkdir(parents=True, exist_ok=True)
@@ -941,7 +1149,7 @@ def cmd_get(args: list[str]) -> int:
         why = admit()
         if why:
             if not quiet:
-                notify([], "Snag is busy", why)
+                notify_busy(why)
             return die(why)
         job = new_job(info, save_as, s)
     prune(s["keep"])
@@ -955,7 +1163,11 @@ def cmd_get(args: list[str]) -> int:
 
 def cmd_detect(args: list[str]) -> int:
     if "--stdin" in args:
+        # A clipboard owner that never finishes sending must not keep this process around.
+        signal.signal(signal.SIGALRM, lambda *_: (print(json.dumps(detect("")), flush=True), os._exit(0)))
+        signal.alarm(3)
         text = sys.stdin.buffer.read(65536)[:8192].decode("utf-8", "replace")
+        signal.alarm(0)
     elif "--clipboard" in args or not args:
         text = clipboard_text()
     else:
@@ -967,8 +1179,8 @@ def cmd_detect(args: list[str]) -> int:
 def listing() -> dict:
     # Apply the permission migration even if no new job is created.
     private_state()
-    jobs = all_jobs()
-    reap(jobs)
+    reap(all_jobs())
+    jobs = all_jobs()  # read after reaping, so a download marked failed shows as failed
     keys = ("id", "url", "site", "kind", "as", "state", "percent", "speed", "eta", "title", "uploader",
             "duration", "files", "size", "thumb", "error", "created", "finished")
     out = []
@@ -1037,19 +1249,20 @@ def cmd_cancel(args: list[str]) -> int:
         except OSError:
             pass
     time.sleep(0.3)
-    shutil.rmtree(TMP / job["id"], ignore_errors=True)
+    clean_tmp(job)
     return 0
 
 
 def cmd_retry(args: list[str]) -> int:
     job = need_job(args)
-    if job["state"] in ACTIVE:
-        return 0
     with admission_lock():
         reap(all_jobs())
+        job = read_job(job["id"])  # again, under the lock: a second retry may have won
+        if not job or job.get("state") in ACTIVE or worker_alive(job):
+            return 0
         why = admit()
         if why:
-            notify([], "Snag is busy", why)
+            notify_busy(why)
             return die(why)
         job.update(state="queued", percent=0, error="", created=time.time(), pid=0, limit=False)
         job["options"].update(limits_of(load_settings()))  # retry under the limits as they are now
@@ -1152,10 +1365,10 @@ def main(argv: list[str]) -> int:
         if job:
             notify_limit(job)
         return 0
-    if cmd == "_notify":
+    if cmd in ("_notify", "_done"):
         job = read_job(rest[0])
         if job and job.get("files"):
-            notify_done(job, again=True)
+            notify_done(job, again=cmd == "_notify")
         return 0
     table = {
         "get": cmd_get, "detect": cmd_detect, "list": cmd_list, "cancel": cmd_cancel, "retry": cmd_retry,

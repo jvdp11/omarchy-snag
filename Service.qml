@@ -114,7 +114,9 @@ Item {
     if (info.url === clipLink.url) return
     clipLink = info
     // The link already there when the shell started is not a new copy.
-    if (!first && clipboardMode === "auto" && info.known && info.auto && !isActive(info.url)) grab(info.url, "")
+    // A link that is downloading or already saved is left alone.
+    if (!first && clipboardMode === "auto" && info.known && info.auto && !isActive(info.url) && !hasDownloaded(info.url))
+      grab(info.url, "")
   }
 
   // ---- Actions ---------------------------------------------------------------

@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "id": "jvdp.snag",
   "name": "Snag",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "author": "jvdp",
   "license": "MIT",
   "description": "Save the video or GIF from a link to a post (X, YouTube, Instagram, TikTok, Reddit, Bluesky…) to your downloads, from the bar or a shortcut.",
