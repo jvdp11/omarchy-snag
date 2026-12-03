@@ -547,6 +547,135 @@ class LimitsTest(unittest.TestCase):
         self.assertEqual(done["state"], "error")
         self.assertEqual(done["pid"], 0)
 
+    def test_non_media_extensions_from_yt_dlp_are_rejected(self):
+        fake_tool(self.bin, "yt-dlp", (
+            'for a in "$@"; do [ "$next" = 1 ] && [ -z "$out" ] && out="$a"; next=; [ "$a" = -P ] && next=1; done\n'
+            'mkdir -p "$out"\n'
+            'printf "#!/bin/sh\\nid\\n" > "$out/payload.unknown_video"\n'
+            'echo "SNAGF $out/payload.unknown_video"\n'))
+        job = self.job()
+        snag.Worker(job["id"]).run()
+        done = snag.read_job(job["id"])
+        self.assertEqual(done["state"], "error")
+        self.assertIn("No video found", done["error"])
+        self.assertEqual(list(self.out.iterdir()) if self.out.exists() else [], [])
+
+    def test_fast_download_and_existing_gif_still_enforce_size_and_free_space_limits(self):
+        fake_tool(self.bin, "yt-dlp", (
+            'for a in "$@"; do [ "$next" = 1 ] && [ -z "$out" ] && out="$a"; next=; [ "$a" = -P ] && next=1; done\n'
+            'mkdir -p "$out"; head -c 5000 /dev/zero > "$out/fast.mp4"; echo "SNAGF $out/fast.mp4"\n'))
+        job = self.job()
+        with patch.object(snag, "job_limits", return_value=(60, 1000, 1)):
+            snag.Worker(job["id"]).run()
+        done = snag.read_job(job["id"])
+        self.assertEqual((done["state"], done["limit"]), ("error", True))
+        self.assertEqual(list(self.out.iterdir()) if self.out.exists() else [], [])
+
+        # Existing GIF rejected when destination is below min_free.
+        gif_job = self.job("gif")
+        self.out.mkdir(exist_ok=True)
+        src = self.out / "in.gif"
+        src.write_bytes(b"GIF89a" + b"\0" * 20)
+        errors = []
+        with patch.object(snag, "disk_free", return_value=1):
+            self.assertIsNone(self.worker(gif_job).to_gif(src, self.out, errors, self.out))
+        self.assertIn("left on the disk", errors[-1])
+
+    def test_duplicate_snagf_paths_commit_once_without_deleting_output(self):
+        fake_tool(self.bin, "yt-dlp", (
+            'for a in "$@"; do [ "$next" = 1 ] && [ -z "$out" ] && out="$a"; next=; [ "$a" = -P ] && next=1; done\n'
+            'mkdir -p "$out"; echo video > "$out/clip.mp4"\n'
+            'echo "SNAGF $out/clip.mp4"; echo "SNAGF $out/clip.mp4"\n'))
+        fake_tool(self.bin, "ffprobe", "echo 0\n")
+        fake_tool(self.bin, "ffmpeg", "exit 1\n")
+        job = self.job()
+        snag.Worker(job["id"]).run()
+        done = snag.read_job(job["id"])
+        self.assertEqual(done["state"], "done")
+        self.assertEqual(len(done["files"]), 1)
+        self.assertTrue(Path(done["files"][0]).is_file())
+
+    def test_per_site_cross_disk_commit_checks_free_space_and_copies_atomically(self):
+        self.out.mkdir()
+        site_dir = self.out / "BBC"
+        stage = Path(self.dir.name) / "stage"
+        stage.mkdir()
+        src = stage / "clip.mp4"
+        src.write_bytes(b"video-bytes")
+        w = self.worker(self.job())
+        with patch.object(snag, "same_disk", return_value=False), patch.object(snag, "disk_free", return_value=1):
+            with self.assertRaises(OSError):
+                w.commit(src, site_dir)
+            self.assertIn("left on the disk", w.limit)
+        self.assertEqual(list(site_dir.iterdir()), [])
+        w2 = self.worker(self.job())
+        with patch.object(snag, "same_disk", return_value=False):
+            dest = w2.commit(src, site_dir)
+        self.assertEqual(dest.read_bytes(), b"video-bytes")
+        self.assertFalse(src.exists())
+
+    def test_cancel_never_clobbers_done_and_superseded_worker_leaves_retry_folder_alone(self):
+        job = self.job()
+        job.update(state="done", files=[str(self.out / "clip.mp4")])
+        snag.write_json(snag.job_path(job["id"]), job)
+        snag.cmd_cancel([job["id"]])
+        self.assertEqual(snag.read_job(job["id"])["state"], "done")
+
+        # Worker created for an earlier run exits without deleting the retried job's tmp folder.
+        j2 = self.job()
+        stale_worker = snag.Worker(j2["id"])
+        j2.update(state="canceled", pid=0)
+        snag.write_json(snag.job_path(j2["id"]), j2)
+        with patch.object(snag, "spawn"):
+            snag.cmd_retry([j2["id"]])
+        retry_tmp = snag.TMP / j2["id"]
+        retry_tmp.mkdir(parents=True, exist_ok=True)
+        with self.assertRaises(SystemExit):
+            stale_worker.save(force=True, pid=999999)
+        self.assertTrue(retry_tmp.exists())
+        self.assertEqual(snag.read_job(j2["id"])["state"], "queued")
+
+    def test_remove_outputs_never_deletes_a_replacement_file_with_another_inode(self):
+        self.out.mkdir()
+        w = self.worker(self.job())
+        mine = self.out / "clip.mp4"
+        mine.write_bytes(b"mine")
+        st = mine.stat()
+        w.outputs = [str(mine)]
+        w.reserved = [{"path": str(mine), "dev": st.st_dev, "inos": [st.st_ino]}]
+        mine.unlink()
+        mine.write_bytes(b"theirs")
+        if mine.stat().st_ino == st.st_ino:
+            self.skipTest("file system reused the inode")
+        w.remove_outputs()
+        self.assertEqual(mine.read_bytes(), b"theirs")
+
+    def test_relative_folder_and_copy_timeout_are_safe(self):
+        resolved = snag.folder_of({"folder": "Videos/Snag"})
+        self.assertTrue(resolved.is_absolute())
+        self.assertTrue(snag.file_uri("Videos/clip.mp4").startswith("file:///"))
+        with patch.object(snag.shutil, "which", return_value="/usr/bin/wl-copy"), \
+                patch.object(snag.subprocess, "run", side_effect=snag.subprocess.TimeoutExpired("wl-copy", 5)):
+            snag.copy_files(["/tmp/clip.mp4"])  # must not raise
+
+    def test_reap_cleans_a_worker_killed_mid_cancel(self):
+        self.out.mkdir()
+        job = self.job()
+        reserved = self.out / "clip.mp4"
+        reserved.write_bytes(b"")
+        st = reserved.stat()
+        side = self.out / f".snag-{job['id']}"
+        side.mkdir()
+        job.update(state="canceled", finished=0, pid=999999, tmp=str(side),
+                   reserved=[{"path": str(reserved), "dev": st.st_dev, "inos": [st.st_ino]}])
+        snag.write_json(snag.job_path(job["id"]), job)
+        snag.reap(snag.all_jobs())
+        after_reap = snag.read_job(job["id"])
+        self.assertEqual(after_reap["state"], "canceled")
+        self.assertEqual((after_reap["pid"], after_reap["reserved"]), (0, []))
+        self.assertFalse(reserved.exists())
+        self.assertFalse(side.exists())
+
 
 class NotifierSlotsTest(unittest.TestCase):
     def test_waiting_notifications_are_capped(self):
@@ -614,6 +743,14 @@ class DetectTest(unittest.TestCase):
             p.stdin.close()
         self.assertLess(time.monotonic() - start, 8)
         self.assertIn(b'"kind"', out)
+
+    def test_detect_double_dash_treats_option_shaped_text_as_text(self):
+        import io
+        from contextlib import redirect_stdout
+        buf = io.StringIO()
+        with patch.object(snag, "clipboard_text", side_effect=AssertionError("clipboard read")), redirect_stdout(buf):
+            snag.cmd_detect(["--", "--clipboard"])
+        self.assertIn('"kind": "none"', buf.getvalue())
 
 
 if __name__ == "__main__":

@@ -66,6 +66,10 @@ BROWSERS = ("off", "chromium", "brave", "chrome", "firefox", "vivaldi", "edge", 
 ACTIVE = ("queued", "downloading", "converting")
 
 DIRECT_EXT = (".mp4", ".m4v", ".mov", ".webm", ".mkv", ".gif", ".gifv", ".mp3", ".m4a", ".ogg", ".opus", ".wav")
+MEDIA_EXT = (
+    ".mp4", ".m4v", ".mov", ".webm", ".mkv", ".avi", ".flv", ".ts", ".mpg", ".mpeg", ".3gp", ".ogv",
+    ".gif", ".mp3", ".m4a", ".aac", ".ogg", ".oga", ".opus", ".wav", ".flac", ".weba",
+)
 
 
 def default_folder() -> str:
@@ -149,7 +153,10 @@ def save_settings(s: dict) -> None:
 
 def folder_of(s: dict) -> Path:
     f = (s.get("folder") or "").strip()
-    return Path(os.path.expanduser(f)) if f else Path(default_folder())
+    if not f:
+        return Path(default_folder()).resolve()
+    p = Path(os.path.expanduser(f))
+    return (p if p.is_absolute() else HOME / p).resolve()
 
 
 # ---------------------------------------------------------------------------
@@ -363,18 +370,29 @@ def reap(jobs: list[dict]) -> None:
     """Mark downloads whose worker died (reboot, kill) as failed, and remove their partial files."""
     now = time.time()
     for j in jobs:
-        if j.get("state") not in ACTIVE or worker_alive(j):
+        state = j.get("state")
+        needs_cancel_cleanup = state == "canceled" and bool(j.get("pid") or j.get("reserved"))
+        if (state not in ACTIVE and not needs_cancel_cleanup) or worker_alive(j):
             continue
         # Read again now that the worker is known to be gone: it may have finished since.
         j = read_job(j["id"])
-        if not j or j.get("state") not in ACTIVE or worker_alive(j) or now - j.get("created", now) <= 20:
+        if not j or worker_alive(j):
             continue
-        kill_job_processes(j)
-        for r in j.get("reserved") or []:  # names it reserved in the download folder; it never finished
-            remove_if_ours(r)
-        j.update(state="error", error="Stopped before it finished", finished=now, pid=0, reserved=[])
-        write_json(job_path(j["id"]), j)
-        clean_tmp(j)
+        state = j.get("state")
+        if state in ACTIVE and now - j.get("created", now) > 20:
+            kill_job_processes(j)
+            for r in j.get("reserved") or []:  # names it reserved in the download folder; it never finished
+                remove_if_ours(r)
+            j.update(state="error", error="Stopped before it finished", finished=now, pid=0, reserved=[])
+            write_json(job_path(j["id"]), j)
+            clean_tmp(j)
+        elif state == "canceled" and (j.get("pid") or j.get("reserved")) and now - j.get("finished", 0) > 5:
+            kill_job_processes(j)
+            for r in j.get("reserved") or []:
+                remove_if_ours(r)
+            j.update(pid=0, reserved=[])
+            write_json(job_path(j["id"]), j)
+            clean_tmp(j)
     # Work folders no live download owns (a worker killed outright leaves its own behind).
     # The job is read again here: one may have started since the list above was read.
     try:
@@ -453,6 +471,7 @@ def new_job(info: dict, save_as: str, s: dict) -> dict:
     folder = folder_of(s)
     job = {
         "id": jid,
+        "run": os.urandom(4).hex(),
         "url": info["url"],
         "site": info["site"],
         "kind": info["kind"],
@@ -752,11 +771,14 @@ class Worker:
     def __init__(self, jid: str):
         self.jid = jid
         self.job = read_job(jid)
+        self.run_id = self.job.get("run") if self.job else None
         self.last_write = 0.0
         self.proc: subprocess.Popen | None = None
         self.limit = ""
         self.slot: int | None = None
         self.group_lock = threading.RLock()  # yt-dlp is reaped only under it; reentrant for the SIGTERM handler
+        self.abort_lock = threading.RLock()
+        self.aborted = False
         self.files: list[str] = []      # what yt-dlp reported as finished
         self.outputs: list[str] = []    # names this job reserved in the download folder: only these are ever removed
         self.reserved: list[dict] = []  # the same, with device and inode, kept in the job file for reap
@@ -764,24 +786,45 @@ class Worker:
         self.gif_bytes = 0
 
     def release_slot(self) -> None:
-        if self.slot is not None:
-            os.close(self.slot)
-            self.slot = None
+        with self.abort_lock:
+            if self.slot is not None:
+                os.close(self.slot)
+                self.slot = None
+
+    def superseded(self, cur: dict | None = None) -> bool:
+        cur = read_job(self.jid) if cur is None else cur
+        return cur is not None and cur.get("run") != self.run_id
 
     def canceled(self) -> bool:
         cur = read_job(self.jid)
-        return cur is None or cur.get("state") == "canceled"
+        return cur is None or cur.get("state") == "canceled" or cur.get("run") != self.run_id
 
     def save(self, force=False, **fields) -> None:
         self.job.update(fields)
         now = time.monotonic()
         if not force and now - self.last_write < 0.25:
             return
-        if self.canceled():
+        with admission_lock():
+            cur = read_job(self.jid)
+            abort_now = cur is None or cur.get("state") == "canceled" or cur.get("run") != self.run_id
+            if not abort_now:
+                self.last_write = now
+                write_json(job_path(self.jid), self.job)
+        if abort_now:
             self.abort()
             raise SystemExit(0)
-        self.last_write = now
-        write_json(job_path(self.jid), self.job)
+
+    def target_dir(self, base: Path) -> Path:
+        return base / safe_dir_name(self.job["site"]) if self.job["options"]["perSite"] else base
+
+    def check_space(self, tmp_dir: Path, out_dir: Path) -> str:
+        _, max_bytes, min_free = job_limits(self.job)
+        if tmp_dir.exists() and dir_size(tmp_dir) > max_bytes:
+            return f"Stopped at the {size_label(max_bytes // 1024**2)} limit"
+        probe = out_dir if out_dir.exists() else out_dir.parent
+        if min(disk_free(probe), disk_free(tmp_dir)) < min_free:
+            return f"Stopped: less than {min_free // 1024**3} GB left on the disk"
+        return ""
 
     def run(self) -> None:
         if not self.job:
@@ -796,12 +839,13 @@ class Worker:
     def download(self) -> None:
         o = self.job["options"]
         base = Path(o["folder"])
-        # The per-site folder is made only when a file is saved into it (see commit).
-        out_dir = base / safe_dir_name(self.job["site"]) if o["perSite"] else base
+        # The per-site folder is made only when a file is saved into it (see commit),
+        # but an existing one (such as a symlink to another disk) decides where to stage.
+        out_dir = self.target_dir(base)
         gif = self.job["as"] == "gif"
         try:
             base.mkdir(parents=True, exist_ok=True)
-            tmp_dir = work_dir(self.jid, base)
+            tmp_dir = work_dir(self.jid, out_dir if out_dir.exists() else base)
             tmp_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
         except OSError as e:
             return self.fail(f"Can't write to {base}: {e.strerror}")
@@ -812,9 +856,12 @@ class Worker:
         self.save(force=True, pid=os.getpid())  # waiting, alive
         self.slot = take_slot(self.canceled)
         if self.slot is None:
-            return
+            return self.abort()
         self.save(force=True, state="downloading", pid=os.getpid(), percent=0, error="", files=[], size=0, thumb="", finished=0)
         self.deadline = time.monotonic() + job_limits(self.job)[0]
+        self.limit = self.check_space(tmp_dir, self.target_dir(base))
+        if self.limit:
+            return self.fail(self.limit, limit=True)
         # Everything is made in the job's own work folder and only moved into the download
         # folder when finished, under a name reserved for it (see commit).
         stage = tmp_dir / "out"
@@ -850,33 +897,48 @@ class Worker:
             self.proc.stderr.close()
         if self.canceled():
             return self.abort()
+        if not self.limit:
+            self.limit = self.check_space(tmp_dir, self.target_dir(base))
         if self.limit:
             return self.fail(self.limit, limit=True)
-        # Only what yt-dlp finished inside this job's own folder counts.
-        files = [f for f in files if os.path.isfile(f) and Path(f).resolve().is_relative_to(tmp_dir.resolve())]
-        if not files:  # also when yt-dlp exits 0 without saving anything
-            return self.fail(friendly_error(errors, self.job))
+        # Only unique media files yt-dlp finished inside this job's own folder count.
+        staged = list(dict.fromkeys(
+            f for f in files if os.path.isfile(f) and Path(f).resolve().is_relative_to(tmp_dir.resolve())
+        ))
+        files = [f for f in staged if Path(f).suffix.lower() in MEDIA_EXT]
+        if not files:  # also when yt-dlp exits 0 without saving media (or saves .unknown_video)
+            return self.fail("No video found at this link" if staged else friendly_error(errors, self.job))
 
+        out_dir = self.target_dir(base)
         if gif:
             self.save(force=True, state="converting", percent=100, speed="", eta="")
-            gifs = []
+            gifs, gif_limit = [], ""
             for f in files:
-                g = self.to_gif(Path(f), tmp_dir, errors)
+                before = len(errors)
+                g = self.to_gif(Path(f), tmp_dir, errors, out_dir)
                 if g:
                     gifs.append(str(g))
+                elif len(errors) > before and any(k in errors[-1] for k in ("over ", "left for GIFs", "left on the disk")):
+                    gif_limit = errors[-1]
                 if self.limit:
                     break
             if self.limit:
                 return self.fail(self.limit, limit=True)
             if not gifs:
-                return self.fail("Couldn't make a GIF: " + (errors[-1] if errors else "ffmpeg failed")[:120])
+                msg = "Couldn't make a GIF: " + (errors[-1] if errors else "ffmpeg failed")[:120]
+                return self.fail(msg, limit=bool(gif_limit))
             files = gifs
         # The thumbnail comes from the staged file, so saving is the last step before "done".
         thumb = self.thumbnail(files[0]) if self.job["as"] != "audio" else ""
+        self.limit = self.check_space(tmp_dir, out_dir)
+        if self.limit:
+            return self.fail(self.limit, limit=True)
         try:
             files = [str(self.commit(Path(f), out_dir)) for f in files]
         except OSError as e:
             self.remove_outputs()
+            if self.limit:
+                return self.fail(self.limit, limit=True)
             return self.fail(f"Couldn't save to {out_dir}: {e.strerror or e}")
         clean_tmp(self.job)
 
@@ -885,15 +947,16 @@ class Worker:
             self.job["title"] = Path(files[0]).stem
         self.save(force=True, state="done", percent=100, speed="", eta="", files=files, size=size, thumb=thumb, finished=time.time(),
                   pid=0, reserved=[])
-        if self.canceled():  # a cancel that landed as this was written wins
-            return self.abort()
+        with self.abort_lock:
+            self.aborted = True  # finished under the lock: a late signal must not remove the saved file
+            self.reserved, self.outputs = [], []
         self.release_slot()  # the next download can start while this one is announced
         after(self.job)
         # From a helper, so this worker exits and frees its slot now.
         if o["notify"] and not notice("_done", self.jid):
             notify_done(self.job, buttons=False)
 
-    def to_gif(self, src: Path, tmp_dir: Path, errors: list[str]) -> Path | None:
+    def to_gif(self, src: Path, tmp_dir: Path, errors: list[str], out_dir: Path | None = None) -> Path | None:
         """One GIF, made in the work folder, within what is left of this download's time and GIF budget."""
         o = self.job["options"]
         gif_dir = tmp_dir / "gif"
@@ -903,20 +966,24 @@ class Worker:
         while dest.exists():  # this job's own folder: only it writes here
             dest, n = gif_dir / f"{src.stem} ({n}).gif", n + 1
         max_time, max_bytes, min_free = job_limits(self.job)
+        probe = out_dir if (out_dir and out_dir.exists()) else (out_dir.parent if out_dir else tmp_dir)
         cap = min(GIF_MAX_BYTES, max_bytes) - self.gif_bytes  # for all of this download's GIFs together
         if cap <= 0:
             errors.append(f"its GIFs would be over {size_label(min(GIF_MAX_BYTES, max_bytes) // 1024**2)}")
             return None
         if src.suffix.lower() == ".gif":
-            # Already a GIF: kept as it is, within the same GIF budget.
+            # Already a GIF: kept as it is, within the same GIF and free-disk budgets.
             size = src.stat().st_size
             if size > cap:
                 errors.append(f"it is over the {size_label(cap // 1024**2)} left for GIFs")
                 return None
-            # It stays where yt-dlp put it (the work folder, on the output's disk): no copy, no new space.
+            extra = 0 if same_disk(src.parent, probe) else size
+            if min(disk_free(tmp_dir), disk_free(probe) - extra) < min_free:
+                errors.append(f"less than {min_free // 1024**3} GB would be left on the disk")
+                return None
             self.gif_bytes += size
             return src
-        if disk_free(tmp_dir) - cap < min_free:
+        if min(disk_free(tmp_dir), disk_free(probe)) - cap < min_free:
             errors.append(f"less than {min_free // 1024**3} GB would be left on the disk")
             return None
         # Both sides capped before anything else holds frames: a tall or huge source stays small.
@@ -944,6 +1011,10 @@ class Worker:
                 errors += [l for l in r.stderr.splitlines() if l.strip()][-3:]
                 break
         else:
+            if min(disk_free(tmp_dir), disk_free(probe)) < min_free:
+                dest.unlink(missing_ok=True)
+                self.limit = f"Stopped: less than {min_free // 1024**3} GB left on the disk"
+                return None
             if dest.exists() and dest.stat().st_size < cap:
                 self.gif_bytes += dest.stat().st_size
                 return dest
@@ -956,11 +1027,17 @@ class Worker:
         """Move a finished file into the download folder without ever replacing a file there.
 
         The name is reserved first by creating it exclusively (O_EXCL), so neither an existing
-        file nor another download can hold it; the file is then renamed onto that placeholder,
-        which is a rename because the work folder is on the same file system (see work_dir).
+        file nor another download can hold it; the file is then renamed onto that placeholder.
+        When out_dir is on another file system (e.g. extractor_key switched perSite onto a mount),
+        the file is staged onto out_dir first after checking free space, then renamed into place.
         When no free name is left, the file is not saved rather than replacing anything."""
         out_dir.mkdir(parents=True, exist_ok=True)
         src_st = os.stat(src)
+        _, _, min_free = job_limits(self.job)
+        cross = not same_disk(src.parent, out_dir)
+        if disk_free(out_dir) - (src_st.st_size if cross else 0) < min_free:
+            self.limit = f"Stopped: less than {min_free // 1024**3} GB left on the disk"
+            raise OSError(errno.ENOSPC, self.limit)
         for n in range(1, MAX_NAMES + 1):
             dest = out_dir / (src.name if n == 1 else f"{src.stem} ({n}){src.suffix}")
             try:
@@ -970,31 +1047,63 @@ class Worker:
             ph = os.fstat(fd)
             os.close(fd)
             self.outputs.append(str(dest))  # ours from here on, so a cancel cleans it up too
-            # And a crash: reap removes it, but only while it is still the placeholder or this file.
-            self.reserved.append({"path": str(dest), "dev": ph.st_dev, "inos": [ph.st_ino, src_st.st_ino]})
+            record = {"path": str(dest), "dev": ph.st_dev, "inos": [ph.st_ino, src_st.st_ino]}
+            self.reserved.append(record)
             self.save(force=True, reserved=self.reserved)
-            os.replace(src, dest)
+            if cross:
+                part = out_dir / f".snag-{self.jid}-{n}.part"
+                try:
+                    pfd = os.open(part, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
+                    with os.fdopen(pfd, "wb") as dst_f, open(src, "rb") as src_f:
+                        shutil.copyfileobj(src_f, dst_f)
+                    part_st = os.lstat(part)
+                    record["inos"].append(part_st.st_ino)
+                    self.save(force=True, reserved=self.reserved)
+                    os.replace(part, dest)
+                    src.unlink(missing_ok=True)
+                except BaseException:
+                    part.unlink(missing_ok=True)
+                    raise
+            else:
+                os.replace(src, dest)
             return dest
         raise FileExistsError(errno.EEXIST, f"no free name for {src.name}")
 
     def remove_outputs(self) -> None:
         """Delete what this download saved in the download folder (a stop or cancel keeps nothing).
-        Only names it reserved itself are in the list, so another file is never touched."""
-        for f in self.outputs:
-            try:
-                os.unlink(f)
-            except OSError:
-                pass
-        self.outputs = []
+        Inode-checked when reserved records exist, so a replacement file is never touched."""
+        with self.abort_lock:
+            reserved, outputs = self.reserved, self.outputs
+            self.reserved, self.outputs = [], []
+        reserved_paths = {r.get("path") for r in reserved if isinstance(r, dict)}
+        for r in reserved:
+            remove_if_ours(r)
+        for f in outputs:
+            if f not in reserved_paths:
+                try:
+                    os.unlink(f)
+                except OSError:
+                    pass
 
     def abort(self) -> None:
         """Canceled: stop everything and leave nothing behind."""
+        with self.abort_lock:
+            if self.aborted:
+                return
+            self.aborted = True
         self.kill_proc()
         if self.proc:
             self.kill_strays()
         self.remove_outputs()
         self.release_slot()
-        clean_tmp(self.job)
+        with admission_lock():
+            cur = read_job(self.jid)
+            superseded = self.superseded(cur)
+            if not superseded:
+                clean_tmp(self.job)
+            if cur and cur.get("state") == "canceled" and not superseded:
+                cur.update(pid=0, reserved=[])
+                write_json(job_path(self.jid), cur)
 
     def read_out(self, files: list[str]) -> None:
         """yt-dlp's output: progress, metadata and finished files (in its own thread, so a
@@ -1073,23 +1182,22 @@ class Worker:
         with self.group_lock:
             return self.proc.wait()
 
-    def watch(self, files: list[str], tmp_dir: Path, out_dir: Path) -> None:
+    def watch(self, files: list[str], tmp_dir: Path, base: Path) -> None:
         """Stop yt-dlp when the download runs too long, grows too big or the disk fills up.
         When yt-dlp itself is gone, anything it left in its group is killed, so nothing it
         started can keep writing, or keep the output pipe (and the worker) open."""
-        max_time, max_bytes, min_free = job_limits(self.job)
+        max_time, _, _ = job_limits(self.job)
         while True:
-            if self.leader_exited():
-                self.kill_group(signal.SIGKILL)
-                return
+            done = self.leader_exited()
             if time.monotonic() > self.deadline:
                 self.limit = f"Stopped at the {max_time // 60}-minute limit"
-            elif dir_size(tmp_dir) > max_bytes:  # everything is written inside the work folder
-                self.limit = f"Stopped at the {size_label(max_bytes // 1024**2)} limit"
-            elif min(disk_free(out_dir), disk_free(tmp_dir)) < min_free:
-                self.limit = f"Stopped: less than {min_free // 1024**3} GB left on the disk"
+            else:
+                self.limit = self.check_space(tmp_dir, self.target_dir(base))
             if self.limit:
                 self.kill_proc()
+                return
+            if done:
+                self.kill_group(signal.SIGKILL)
                 return
             time.sleep(0.5)
 
@@ -1105,7 +1213,7 @@ class Worker:
         self.kill_group(signal.SIGKILL)
 
     def thumbnail(self, f: str) -> str:
-        THUMBS.mkdir(parents=True, exist_ok=True)
+        THUMBS.mkdir(parents=True, exist_ok=True, mode=0o700)
         out = THUMBS / f"{self.jid}.jpg"
         # A frame a little way in: many videos open on black.
         start = 0.0
@@ -1149,21 +1257,29 @@ class Worker:
 # After a download
 
 def file_uri(f: str) -> str:
-    return "file://" + urllib.parse.quote(f)
+    return "file://" + urllib.parse.quote(os.path.abspath(f))
 
 
 def copy_files(files: list[str], as_path=False) -> None:
     if not files or not shutil.which("wl-copy"):
         return
+    resolved = [os.path.abspath(f) for f in files]
     if as_path:
-        data, mime = "\n".join(files), "text/plain"
+        data, mime = "\n".join(resolved), "text/plain"
     else:
-        data, mime = "".join(file_uri(f) + "\r\n" for f in files), "text/uri-list"
-    subprocess.run(["wl-copy", "--type", mime], input=data.encode(), timeout=5)
+        data, mime = "".join(file_uri(f) + "\r\n" for f in resolved), "text/uri-list"
+    try:
+        subprocess.run(["wl-copy", "--type", mime], input=data.encode(), timeout=5)
+    except (OSError, subprocess.SubprocessError):
+        pass
 
 
 def open_file(f: str) -> None:
-    subprocess.Popen(["xdg-open", f], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+    try:
+        subprocess.Popen(["xdg-open", os.path.abspath(f)], stdin=subprocess.DEVNULL,
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+    except OSError:
+        pass
 
 
 def reveal(f: str) -> None:
@@ -1299,7 +1415,7 @@ def cmd_get(args: list[str]) -> int:
                 notify_done(prev, again=True, buttons=False)
             print(prev["id"])
             return 0
-    JOBS.mkdir(parents=True, exist_ok=True)
+    JOBS.mkdir(parents=True, exist_ok=True, mode=0o700)
     with admission_lock():
         reap(all_jobs())
         why = admit()
@@ -1318,7 +1434,9 @@ def cmd_get(args: list[str]) -> int:
 
 
 def cmd_detect(args: list[str]) -> int:
-    if "--stdin" in args:
+    if args and args[0] == "--":
+        text = " ".join(args[1:])
+    elif "--stdin" in args:
         # A clipboard owner that never finishes sending must not keep this process around.
         signal.signal(signal.SIGALRM, lambda *_: (print(json.dumps(detect("")), flush=True), os._exit(0)))
         signal.alarm(3)
@@ -1371,7 +1489,7 @@ def cmd_list(args: list[str]) -> int:
     if "--watch" not in args:
         print(json.dumps(listing(), ensure_ascii=False, allow_nan=False))
         return 0
-    JOBS.mkdir(parents=True, exist_ok=True)
+    JOBS.mkdir(parents=True, exist_ok=True, mode=0o700)
     last, last_full = None, 0.0
     try:
         while True:
@@ -1397,13 +1515,16 @@ def need_job(args: list[str]) -> dict:
 
 
 def cmd_cancel(args: list[str]) -> int:
-    job = need_job(args)
-    if job["state"] not in ACTIVE:
-        return 0
-    pid = job.get("pid")
-    job.update(state="canceled", speed="", eta="", finished=time.time(), error="")
-    write_json(job_path(job["id"]), job)
-    if worker_alive(job):
+    target = need_job(args)
+    with admission_lock():
+        job = read_job(target["id"])
+        if not job or job.get("state") not in ACTIVE:
+            return 0
+        pid = job.get("pid")
+        alive = worker_alive(job)
+        job.update(state="canceled", speed="", eta="", finished=time.time(), error="")
+        write_json(job_path(job["id"]), job)
+    if alive:
         try:
             os.killpg(os.getpgid(pid), signal.SIGTERM)
         except OSError:
@@ -1411,13 +1532,23 @@ def cmd_cancel(args: list[str]) -> int:
     time.sleep(0.3)
     with admission_lock():  # a retry started meanwhile owns the work folder now
         cur = read_job(job["id"])
-        if cur and cur.get("state") == "canceled":
+        if cur and cur.get("state") == "canceled" and not worker_alive(cur):
+            kill_job_processes(cur)
+            for r in cur.get("reserved") or []:
+                remove_if_ours(r)
+            if cur.get("pid") or cur.get("reserved"):
+                cur.update(pid=0, reserved=[])
+                write_json(job_path(cur["id"]), cur)
             clean_tmp(cur)
     return 0
 
 
 def cmd_retry(args: list[str]) -> int:
     job = need_job(args)
+    if job.get("state") == "canceled" and worker_alive(job):
+        end = time.monotonic() + 6
+        while time.monotonic() < end and worker_alive(job):
+            time.sleep(0.1)
     with admission_lock():
         reap(all_jobs())
         job = read_job(job["id"])  # again, under the lock: a second retry may have won
@@ -1427,7 +1558,8 @@ def cmd_retry(args: list[str]) -> int:
         if why:
             notify_busy(why)
             return die(why)
-        job.update(state="queued", percent=0, error="", created=time.time(), pid=0, limit=False, reserved=[])
+        job.update(state="queued", run=os.urandom(4).hex(), percent=0, error="", created=time.time(),
+                   pid=0, limit=False, reserved=[])
         job["options"].update(limits_of(load_settings()))  # retry under the limits as they are now
         write_json(job_path(job["id"]), job)
     spawn(job["id"])

@@ -54,13 +54,15 @@ Panel {
   property string saveAs: "video"
   property string fieldUrl: ""
   property var fieldInfo: ({ url: "", site: "", kind: "none", known: false })
+  property string detectedFor: ""
+  property bool detectAgain: false
   property string prefilled: ""
 
   function kindLabel(info) {
     if (!info || !info.url) return ""
     var site = info.site || ""
-    if (svc && svc.isActive(info.url)) return site + " · downloading now"
-    if (svc && svc.hasDownloaded(info.url)) return site + " · already snagged"
+    if (svc && svc.isActive(info.url, root.saveAs)) return site + " · downloading now"
+    if (svc && svc.hasDownloaded(info.url, root.saveAs)) return site + " · already snagged"
     switch (info.kind) {
     case "post": return site + (["YouTube", "Vimeo", "Twitch", "Dailymotion", "Kick", "Streamable"].indexOf(site) >= 0 ? " video" : " post")
     case "gif": return "GIF file · " + site
@@ -84,6 +86,9 @@ Panel {
     if (!url) return
     svc.grab(url, saveAs)
     fieldUrl = ""
+    fieldInfo = ({ url: "", site: "", kind: "none", known: false })
+    detectedFor = ""
+    detectAgain = false
     prefilled = ""
   }
 
@@ -111,16 +116,27 @@ Panel {
     id: detectTimer
     interval: 120
     onTriggered: {
-      if (root.fieldUrl.trim() === "") { root.fieldInfo = ({ url: "", site: "", kind: "none", known: false }); return }
-      detectProc.command = [root.svc ? root.svc.bin : "snag", "detect", root.fieldUrl.slice(0, 4096)]
+      if (root.fieldUrl.trim() === "") {
+        root.detectAgain = false
+        root.detectedFor = ""
+        root.fieldInfo = ({ url: "", site: "", kind: "none", known: false })
+        return
+      }
+      if (detectProc.running) { root.detectAgain = true; return }
+      root.detectedFor = root.fieldUrl
+      detectProc.command = [root.svc ? root.svc.bin : "snag", "detect", "--", root.fieldUrl.slice(0, 4096)]
       detectProc.running = true
     }
   }
   Process {
     id: detectProc
     stdout: StdioCollector {
-      onStreamFinished: { try { root.fieldInfo = JSON.parse(text) } catch (e) {} }
+      onStreamFinished: {
+        if (root.fieldUrl !== root.detectedFor) return
+        try { root.fieldInfo = JSON.parse(text) } catch (e) {}
+      }
     }
+    onExited: if (root.detectAgain) { root.detectAgain = false; detectTimer.restart() }
   }
   Process {
     id: clipPeek
@@ -154,8 +170,9 @@ Panel {
   }
 
   function prettyPath(p) {
+    p = typeof p === "string" ? p : ""
     var h = svc ? svc.home : ""
-    return h && p.indexOf(h) === 0 ? "~" + p.slice(h.length) : p
+    return h && (p === h || p.indexOf(h + "/") === 0) ? "~" + p.slice(h.length) : p
   }
 
   function humanSize(n) {
@@ -530,7 +547,7 @@ Panel {
                 font.pixelSize: Style.font.bodySmall
                 onEditingFinished: {
                   var t = text.trim()
-                  if (t.indexOf("~") === 0 && root.svc) t = root.svc.home + t.slice(1)
+                  if ((t === "~" || t.indexOf("~/") === 0) && root.svc) t = root.svc.home + t.slice(1)
                   if (root.svc && t !== root.svc.setting("folder")) root.svc.setSetting("folder", t)
                 }
                 Keys.onEscapePressed: root.close()
@@ -623,7 +640,7 @@ Panel {
               label: "Then"
               ButtonGroup {
                 options: [{ value: "nothing", label: "Nothing" }, { value: "copy-file", label: "Copy file", tooltip: "Paste it straight into a chat or mail" },
-                          { value: "copy-path", label: "Copy path" }, { value: "reveal", label: "Show" }]
+                          { value: "copy-path", label: "Copy path" }, { value: "open", label: "Open" }, { value: "reveal", label: "Show" }]
                 value: root.svc ? root.svc.setting("afterDownload") : "nothing"
                 foreground: root.fg; accent: root.accentColor; fontFamily: root.fontFamily; fontSize: Style.font.caption
                 focusable: false
@@ -657,7 +674,8 @@ Panel {
                 width: Style.space(150)
                 showLabel: false
                 options: [{ value: "off", label: "None" }, { value: "chromium", label: "Chromium" }, { value: "brave", label: "Brave" },
-                          { value: "chrome", label: "Chrome" }, { value: "firefox", label: "Firefox" }, { value: "vivaldi", label: "Vivaldi" }]
+                          { value: "chrome", label: "Chrome" }, { value: "firefox", label: "Firefox" }, { value: "vivaldi", label: "Vivaldi" },
+                          { value: "edge", label: "Edge" }, { value: "opera", label: "Opera" }]
                 value: root.svc ? root.svc.setting("cookies") : "off"
                 foreground: root.fg
                 accent: root.accentColor
