@@ -123,9 +123,9 @@ class LimitsTest(unittest.TestCase):
         src = self.out / "clip.mp4"
         src.write_bytes(b"\0")
         w = self.worker(job, seconds=1)
-        self.assertIsNone(w.to_gif(src, self.out, self.out, []))
+        self.assertIsNone(w.to_gif(src, self.out, []))
         self.assertIn("-minute limit", w.limit)
-        self.assertEqual(list(self.out.glob("*.gif")), [])
+        self.assertEqual(list(self.out.glob("gif/*.gif")), [])
 
     def test_gif_conversion_is_capped(self):
         fake_tool(self.bin, "ffmpeg", 'head -c 2000 /dev/zero > "${@: -1}"\n')
@@ -135,9 +135,9 @@ class LimitsTest(unittest.TestCase):
         src.write_bytes(b"\0")
         errors = []
         with patch.object(snag, "GIF_MAX_BYTES", 1000):
-            self.assertIsNone(self.worker(job).to_gif(src, self.out, self.out, errors))
+            self.assertIsNone(self.worker(job).to_gif(src, self.out, errors))
         self.assertIn("try a smaller GIF width", errors[-1])
-        self.assertEqual(list(self.out.glob("*.gif")), [])
+        self.assertEqual(list(self.out.glob("gif/*.gif")), [])
 
     def test_gif_budget_is_for_the_whole_download(self):
         fake_tool(self.bin, "ffmpeg", 'head -c 600 /dev/zero > "${@: -1}"\n')
@@ -148,17 +148,18 @@ class LimitsTest(unittest.TestCase):
         with patch.object(snag, "GIF_MAX_BYTES", 1000):
             for name in ("a.mp4", "b.mp4"):
                 (self.out / name).write_bytes(b"\0")
-            self.assertIsNotNone(w.to_gif(self.out / "a.mp4", self.out, self.out, errors))
-            self.assertIsNone(w.to_gif(self.out / "b.mp4", self.out, self.out, errors))  # 600 + 600 > 1000
-        self.assertEqual(len(list(self.out.glob("*.gif"))), 1)
+            self.assertIsNotNone(w.to_gif(self.out / "a.mp4", self.out, errors))
+            self.assertIsNone(w.to_gif(self.out / "b.mp4", self.out, errors))  # 600 + 600 > 1000
+        self.assertEqual(len(list(self.out.glob("gif/*.gif"))), 1)
 
     def test_gif_filters_cap_both_sides_and_run_in_two_passes(self):
-        fake_tool(self.bin, "ffmpeg", 'echo "$@" >> "$(dirname "${@: -1}")/calls"; head -c 10 /dev/zero > "${@: -1}"\n')
+        calls_file = Path(self.dir.name) / "calls"
+        fake_tool(self.bin, "ffmpeg", f'echo "$@" >> {calls_file}; head -c 10 /dev/zero > "${{@: -1}}"\n')
         job = self.job("gif")
         self.out.mkdir()
         (self.out / "a.mp4").write_bytes(b"\0")
-        self.assertIsNotNone(self.worker(job).to_gif(self.out / "a.mp4", self.out, self.out, []))
-        calls = (self.out / "calls").read_text().splitlines()
+        self.assertIsNotNone(self.worker(job).to_gif(self.out / "a.mp4", self.out, []))
+        calls = calls_file.read_text().splitlines()
         self.assertEqual(len(calls), 2)
         self.assertIn("palettegen", calls[0])
         self.assertNotIn("split", calls[1])
@@ -175,7 +176,7 @@ class LimitsTest(unittest.TestCase):
     def test_a_finished_download_frees_its_slot_before_the_notification(self):
         fake_tool(self.bin, "yt-dlp", (
             'for a in "$@"; do [ "$next" = 1 ] && [ -z "$out" ] && out="$a"; next=; [ "$a" = -P ] && next=1; done\n'
-            'echo hi > "$out/clip.mp4"; echo "SNAGF $out/clip.mp4"\n'))
+            'mkdir -p "$out"; echo hi > "$out/clip.mp4"; echo "SNAGF $out/clip.mp4"\n'))
         fake_tool(self.bin, "ffmpeg", "exit 1\n")
         fake_tool(self.bin, "ffprobe", "echo 0\n")
         self.settings(parallel=1)
@@ -189,20 +190,18 @@ class LimitsTest(unittest.TestCase):
         self.assertIsNotNone(slot)
         os.close(slot)
 
-    def test_an_existing_gif_is_checked_before_it_is_moved(self):
+    def test_an_existing_gif_counts_against_the_gif_budget(self):
         job = self.job("gif")
         self.out.mkdir()
-        src = Path(self.dir.name) / "in.gif"
+        src = self.out / "in.gif"
         src.write_bytes(b"GIF89a" + b"\0" * 100)
         errors = []
-        with patch.object(snag, "disk_free", return_value=1), patch.object(snag, "same_disk", return_value=False):
-            self.assertIsNone(self.worker(job).to_gif(src, self.out, self.out, errors))
-        self.assertTrue(src.exists())
-        self.assertIn("left on the disk", errors[-1])
         with patch.object(snag, "job_limits", return_value=(60, 50, 1)):
-            self.assertIsNone(self.worker(job).to_gif(src, self.out, self.out, errors))
+            self.assertIsNone(self.worker(job).to_gif(src, self.out, errors))
         self.assertIn("over the", errors[-1])
-        self.assertEqual(list(self.out.glob("*.gif")), [])
+        w = self.worker(job)
+        self.assertEqual(w.to_gif(src, self.out, errors), src)  # kept in place, no copy
+        self.assertEqual(w.gif_bytes, 106)
 
     def test_work_folder_is_on_the_same_disk_as_the_output(self):
         self.out.mkdir()
@@ -252,14 +251,18 @@ class LimitsTest(unittest.TestCase):
         pgid = snag.read_job(job["id"])["pgid"]
         worker.kill()
         worker.wait()
-        for _ in range(30):
+        # Dead: gone, or a zombie (in-process tests make this test runner a subreaper,
+        # which then inherits it and doesn't reap it).
+        state = ""
+        for _ in range(50):
             try:
-                os.kill(pgid, 0)
-            except ProcessLookupError:
+                state = Path(f"/proc/{pgid}/stat").read_text().rsplit(")", 1)[1].split()[0]
+            except OSError:
+                state = "gone"
+            if state in ("gone", "Z"):
                 break
             time.sleep(0.1)
-        with self.assertRaises(ProcessLookupError):
-            os.kill(pgid, 0)
+        self.assertIn(state, ("gone", "Z"))
 
     def test_reap_kills_what_a_dead_worker_left_running(self):
         import subprocess
@@ -271,19 +274,85 @@ class LimitsTest(unittest.TestCase):
         snag.reap(snag.all_jobs())
         self.assertEqual(leftover.wait(timeout=5), -9)
 
-    def test_cancel_leaves_nothing_behind(self):
-        job = self.job("gif")
+    def test_cancel_removes_only_what_this_download_saved(self):
+        job = self.job()
         self.out.mkdir()
+        mine = self.out / "mine.mp4"
+        theirs = self.out / "theirs.mp4"
+        mine.write_bytes(b"x")
+        theirs.write_bytes(b"y")
         w = self.worker(job)
-        done, partial = self.out / "done.gif", self.out / "half.gif"
-        done.write_bytes(b"x")
-        partial.write_bytes(b"x")
-        w.outputs, w.partial = [str(done)], partial
+        w.outputs = [str(mine)]
         w.job["tmp"] = str(snag.TMP / job["id"])
         (snag.TMP / job["id"]).mkdir(parents=True)
         w.abort()
-        self.assertEqual(list(self.out.iterdir()), [])
+        self.assertEqual(list(self.out.iterdir()), [theirs])
         self.assertFalse((snag.TMP / job["id"]).exists())
+
+    def test_saving_never_replaces_a_file(self):
+        self.out.mkdir()
+        (self.out / "clip.mp4").write_bytes(b"theirs")
+        stage = Path(self.dir.name) / "stage"
+        stage.mkdir()
+        w = self.worker(self.job())
+        saved = []
+        for content in (b"one", b"two"):
+            (stage / "clip.mp4").write_bytes(content)
+            saved.append(w.commit(stage / "clip.mp4", self.out))
+        self.assertEqual((self.out / "clip.mp4").read_bytes(), b"theirs")
+        self.assertEqual([p.name for p in saved], ["clip (2).mp4", "clip (3).mp4"])
+        self.assertEqual([p.read_bytes() for p in saved], [b"one", b"two"])
+
+    def test_two_downloads_saving_the_same_name_at_once_both_keep_theirs(self):
+        import threading
+        self.out.mkdir()
+        workers, saved = [], []
+        for i in range(8):
+            stage = Path(self.dir.name) / f"stage{i}"
+            stage.mkdir()
+            (stage / "clip.mp4").write_bytes(str(i).encode())
+            workers.append((self.worker(self.job()), stage / "clip.mp4"))
+        go = threading.Barrier(len(workers))
+
+        def save(w, src):
+            go.wait()
+            saved.append(w.commit(src, self.out))
+        threads = [threading.Thread(target=save, args=pair) for pair in workers]
+        for th in threads:
+            th.start()
+        for th in threads:
+            th.join()
+        self.assertEqual(len({p.name for p in saved}), 8)
+        self.assertEqual(sorted(p.read_bytes() for p in saved), [str(i).encode() for i in range(8)])
+
+    def test_with_no_free_name_nothing_is_replaced(self):
+        self.out.mkdir()
+        for name in ("clip.mp4", "clip (2).mp4", "clip (3).mp4"):
+            (self.out / name).write_bytes(b"theirs")
+        stage = Path(self.dir.name) / "stage"
+        stage.mkdir()
+        (stage / "clip.mp4").write_bytes(b"mine")
+        w = self.worker(self.job())
+        with patch.object(snag, "MAX_NAMES", 3), self.assertRaises(FileExistsError):
+            w.commit(stage / "clip.mp4", self.out)
+        self.assertEqual({p.read_bytes() for p in self.out.iterdir()}, {b"theirs"})
+        self.assertEqual(w.outputs, [])
+
+    def test_a_download_named_like_an_existing_file_is_saved_beside_it(self):
+        fake_tool(self.bin, "yt-dlp", (
+            'for a in "$@"; do [ "$next" = 1 ] && [ -z "$out" ] && out="$a"; next=; [ "$a" = -P ] && next=1; done\n'
+            'mkdir -p "$out"; echo new > "$out/clip.mp4"; echo "SNAGF $out/clip.mp4"\n'))
+        fake_tool(self.bin, "ffprobe", "echo 0\n")
+        fake_tool(self.bin, "ffmpeg", "exit 1\n")
+        self.out.mkdir()
+        (self.out / "clip.mp4").write_text("old\n")
+        job = self.job()
+        snag.Worker(job["id"]).run()
+        done = snag.read_job(job["id"])
+        self.assertEqual(done["state"], "done")
+        self.assertEqual((self.out / "clip.mp4").read_text(), "old\n")
+        self.assertEqual([Path(f).name for f in done["files"]], ["clip (2).mp4"])
+        self.assertEqual(Path(done["files"][0]).read_text(), "new\n")
 
     def test_two_retries_start_one_worker(self):
         job = self.job()
@@ -316,6 +385,160 @@ class LimitsTest(unittest.TestCase):
                 snag.notify_busy("busy")
         self.assertEqual(n.call_count, 1)
 
+    def test_a_limit_stop_kills_children_that_ignore_sigterm(self):
+        # yt-dlp exits on SIGTERM, a child it started ignores it and keeps the output pipe open.
+        fake_tool(self.bin, "yt-dlp", (
+            'for a in "$@"; do case "$a" in temp:*) tmp="${a#temp:}";; esac; done\n'
+            "bash -c 'trap \"\" TERM; while :; do head -c 100000 /dev/zero >> \"$0/part\"; sleep 0.1; done' \"$tmp\" &\n"
+            "exec sleep 60\n"))
+        job = self.job()
+        start = time.monotonic()
+        with patch.object(snag, "job_limits", return_value=(1, 1024**3, 1)):
+            snag.Worker(job["id"]).run()
+        self.assertLess(time.monotonic() - start, 15)
+        done = snag.read_job(job["id"])
+        self.assertEqual(done["state"], "error")
+        self.assertIn("-minute limit", done["error"])
+        time.sleep(0.5)
+        self.assertFalse((snag.TMP / job["id"]).exists())  # nothing still writing into it
+
+    def test_yt_dlp_leaving_a_child_behind_does_not_hang_the_worker(self):
+        # yt-dlp exits on its own; a child holding the output pipe must not keep the worker waiting.
+        fake_tool(self.bin, "yt-dlp", "bash -c 'trap \"\" TERM; sleep 60' &\nexit 0\n")
+        job = self.job()
+        start = time.monotonic()
+        snag.Worker(job["id"]).run()
+        self.assertLess(time.monotonic() - start, 10)
+        self.assertEqual(snag.read_job(job["id"])["state"], "error")
+
+    def test_non_finite_numbers_from_yt_dlp_never_reach_the_panel(self):
+        import json as _json
+        fake_tool(self.bin, "yt-dlp", (
+            'echo \'SNAGM {"title": "t", "duration": Infinity}\'\n'
+            'echo "SNAGP NaN%|x|y"\n'
+            "exit 1\n"))
+        job = self.job()
+        snag.Worker(job["id"]).run()
+        self.assertEqual(snag.read_job(job["id"])["duration"], 0)
+        listed = _json.dumps(snag.listing(), allow_nan=False)  # raises on NaN/Infinity
+        self.assertIn(job["id"], listed)
+
+    def test_reap_removes_names_a_crashed_download_reserved(self):
+        self.out.mkdir()
+        job = self.job()
+        reserved = self.out / "clip.mp4"
+        reserved.write_bytes(b"")
+        st = reserved.stat()
+        job.update(created=0, reserved=[{"path": str(reserved), "dev": st.st_dev, "inos": [st.st_ino]}])
+        snag.write_json(snag.job_path(job["id"]), job)
+        snag.reap(snag.all_jobs())
+        self.assertFalse(reserved.exists())
+        self.assertEqual(snag.read_job(job["id"])["reserved"], [])
+
+    def test_cancel_does_not_remove_the_folder_of_a_retry_started_meanwhile(self):
+        job = self.job()
+        (snag.TMP / job["id"]).mkdir(parents=True)
+        real_sleep = time.sleep
+
+        def retry_meanwhile(_):
+            cur = snag.read_job(job["id"])
+            cur["state"] = "queued"  # what a retry writes
+            snag.write_json(snag.job_path(job["id"]), cur)
+        with patch.object(snag.time, "sleep", side_effect=retry_meanwhile):
+            snag.cmd_cancel([job["id"]])
+        self.assertTrue((snag.TMP / job["id"]).exists())
+
+    def test_auto_mode_is_rate_limited_in_the_service(self):
+        qml = (Path(loader.path).parents[1] / "Service.qml").read_text()
+        self.assertIn("autoTimes.length >= autoPerMinute", qml)
+
+    def test_a_process_that_left_yt_dlps_session_cannot_hang_or_outlive_the_worker(self):
+        marker = Path(self.dir.name) / "stray-pid"
+        fake_tool(self.bin, "yt-dlp", (
+            'for a in "$@"; do [ "$next" = 1 ] && [ -z "$out" ] && out="$a"; next=; [ "$a" = -P ] && next=1; done\n'
+            f"setsid bash -c 'echo $$ > {marker}; exec sleep 100' &\n"
+            'mkdir -p "$out"; echo hi > "$out/clip.mp4"; echo "SNAGF $out/clip.mp4"\n'
+            "sleep 0.5; exit 0\n"))
+        fake_tool(self.bin, "ffprobe", "echo 0\n")
+        fake_tool(self.bin, "ffmpeg", "exit 1\n")
+        self.out.mkdir()
+        job = self.job()
+        start = time.monotonic()
+        snag.Worker(job["id"]).run()
+        self.assertLess(time.monotonic() - start, 15)
+        self.assertEqual(snag.read_job(job["id"])["state"], "done")
+        stray = int(marker.read_text())
+        with self.assertRaises(ProcessLookupError):
+            os.kill(stray, 0)
+
+    def test_a_deep_chain_of_escaped_processes_is_stopped_level_by_level(self):
+        pids = Path(self.dir.name) / "chain"
+        pids.mkdir()
+        # Six levels outside yt-dlp's session, each a live parent of the next.
+        fake_tool(self.bin, "yt-dlp", (
+            f'mk() {{ echo $BASHPID > {pids}/$1; [ "$1" -gt 0 ] && (mk $(($1 - 1))) & sleep 100; }}\n'
+            "export -f mk\n"
+            "setsid bash -c 'mk 5' &\n"
+            "sleep 1; exit 1\n"))
+        job = self.job()
+        snag.Worker(job["id"]).run()
+        found = [int(p.read_text()) for p in pids.iterdir()]
+        self.assertEqual(len(found), 6)
+        for pid in found:
+            with self.assertRaises(ProcessLookupError, msg=f"pid {pid} survived"):
+                os.kill(pid, 0)
+
+    def test_reap_never_removes_a_later_file_under_a_reserved_name(self):
+        self.out.mkdir()
+        job = self.job()
+        name = self.out / "clip.mp4"
+        name.write_bytes(b"mine")
+        st = name.stat()
+        record = {"path": str(name), "dev": st.st_dev, "inos": [st.st_ino]}
+        name.unlink()
+        name.write_bytes(b"someone else's, same name")  # a new file: another inode
+        if name.stat().st_ino == st.st_ino:
+            self.skipTest("file system reused the inode")
+        job.update(created=0, reserved=[record])
+        snag.write_json(snag.job_path(job["id"]), job)
+        snag.reap(snag.all_jobs())
+        self.assertTrue(name.exists())
+
+    def test_retry_forgets_names_reserved_by_the_earlier_run(self):
+        job = self.job()
+        job.update(state="canceled", reserved=[{"path": "/x", "dev": 1, "inos": [1]}])
+        snag.write_json(snag.job_path(job["id"]), job)
+        with patch.object(snag, "spawn"):
+            snag.cmd_retry([job["id"]])
+        self.assertEqual(snag.read_job(job["id"])["reserved"], [])
+
+    def test_a_failed_download_leaves_no_empty_site_folder(self):
+        fake_tool(self.bin, "yt-dlp", "exit 1\n")
+        self.settings(perSite=True)
+        job = self.job()
+        snag.Worker(job["id"]).run()
+        self.assertEqual(snag.read_job(job["id"])["state"], "error")
+        self.assertEqual(list(self.out.iterdir()) if self.out.exists() else [], [])
+
+    def test_huge_numbers_from_yt_dlp_do_not_crash_the_worker(self):
+        fake_tool(self.bin, "yt-dlp", "echo 'SNAGM {\"title\": \"t\", \"duration\": 1" + "0" * 400 + "}'\nexit 1\n")
+        job = self.job()
+        snag.Worker(job["id"]).run()
+        done = snag.read_job(job["id"])
+        self.assertEqual((done["state"], done["duration"]), ("error", 0))
+
+    def test_overlong_links_are_not_links(self):
+        self.assertEqual(snag.find_url("https://x.com/a/status/1?" + "a" * 5000), "")
+        self.assertTrue(snag.find_url("https://x.com/a/status/1"))
+
+    def test_clipboard_reads_are_bounded(self):
+        start = time.monotonic()
+        out = snag.bounded_output(["yes"], 8192, 2)  # endless output
+        self.assertEqual(len(out), 8192)
+        out = snag.bounded_output(["sleep", "30"], 8192, 1)  # never answers
+        self.assertEqual(out, b"")
+        self.assertLess(time.monotonic() - start, 6)
+
     def test_a_run_that_saves_nothing_fails_cleanly(self):
         fake_tool(self.bin, "yt-dlp", "exit 0\n")
         job = self.job()
@@ -347,6 +570,21 @@ class NotifierSlotsTest(unittest.TestCase):
             snag.notify_done(job, again=True, buttons=False)
         self.assertEqual(n.call_args.kwargs["wait"], False)
         self.assertFalse(any(a.startswith("--action") for a in n.call_args.args[0]))
+
+
+class NotifyTextTest(unittest.TestCase):
+    def test_remote_text_is_never_an_option_or_markup(self):
+        title = '--action=x=<a href="https://evil.example">open</a>'
+        with patch.object(snag.shutil, "which", return_value="/usr/bin/notify-send"), \
+                patch.object(snag.subprocess, "Popen") as popen:
+            snag.notify(["--urgency=normal"], title, title + "\x1b[31m" + "x" * 1000)
+        argv = popen.call_args.args[0]
+        self.assertEqual(argv[:3], ["notify-send", "--app-name=Snag", "--urgency=normal"])
+        self.assertEqual(argv[3], "--")
+        self.assertNotIn("<a", argv[4] + argv[5])
+        self.assertIn("&lt;a href", argv[4])
+        self.assertNotIn("\x1b", argv[5])
+        self.assertLessEqual(len(argv[5]), 400 * 5)
 
 
 class LimitNoticeTest(unittest.TestCase):

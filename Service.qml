@@ -95,6 +95,8 @@ Item {
   property var clipLink: noLink
   property bool clipPrimed: false
   property string dismissedUrl: ""
+  property var autoTimes: []
+  readonly property int autoPerMinute: 5
   readonly property string clipboardMode: setting("clipboard")
   // A post link on the clipboard that hasn't been snagged yet.
   readonly property bool hasSuggestion: clipboardMode === "suggest" && clipLink.known && clipLink.url !== dismissedUrl
@@ -114,9 +116,15 @@ Item {
     if (info.url === clipLink.url) return
     clipLink = info
     // The link already there when the shell started is not a new copy.
-    // A link that is downloading or already saved is left alone.
-    if (!first && clipboardMode === "auto" && info.known && info.auto && !isActive(info.url) && !hasDownloaded(info.url))
+    // A link that is downloading or already saved is left alone, and auto mode starts at
+    // most autoPerMinute downloads a minute, however fast links are copied.
+    if (!first && clipboardMode === "auto" && info.known && info.auto && !isActive(info.url) && !hasDownloaded(info.url)) {
+      var now = Date.now()
+      autoTimes = autoTimes.filter(function(t) { return now - t < 60000 })
+      if (autoTimes.length >= autoPerMinute) return
+      autoTimes = autoTimes.concat([now])
       grab(info.url, "")
+    }
   }
 
   // ---- Actions ---------------------------------------------------------------
