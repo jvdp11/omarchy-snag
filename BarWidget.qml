@@ -164,7 +164,7 @@ Panel {
 
   function jobMeta(j) {
     switch (j.state) {
-    case "queued": return "Starting…"
+    case "queued": return "Waiting…"
     case "downloading": {
       var parts = [Math.round(j.percent) + "%"]
       if (j.speed) parts.push(j.speed)

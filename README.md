@@ -145,6 +145,11 @@ starts a background process for it, which runs yt-dlp (and ffmpeg for GIFs and
 thumbnails) and keeps the job file up to date. The bar only watches those files,
 so downloads carry on when the shell restarts.
 
+Two downloads run at a time and up to ten more wait their turn; past that, a new
+link is turned away until some finish. A download stops after two hours, at
+8 GB, or when the disk has less than 1 GB free. A GIF is made from at most the
+first 60 seconds of the video, may take up to 10 minutes and can be up to 100 MB.
+
 ## Privacy
 
 Copied text is checked for a link on your machine and never stored.

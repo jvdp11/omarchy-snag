@@ -16,11 +16,14 @@
 
 Settings: ~/.config/omarchy/omarchy-snag.json. Downloads are tracked in
 ~/.local/state/omarchy-snag/jobs/<id>.json; each runs as its own background
-process ("snag _run ID"), so the command returns at once.
+process ("snag _run ID"), so the command returns at once. Two downloads run at a
+time and up to ten more wait their turn; each stops after two hours, at 8 GB,
+or when the disk is nearly full.
 """
 
 from __future__ import annotations
 
+import fcntl
 import json
 import os
 import re
@@ -38,6 +41,17 @@ STATE = Path(os.environ.get("XDG_STATE_HOME") or HOME / ".local/state") / "omarc
 JOBS = STATE / "jobs"
 THUMBS = STATE / "thumbs"
 TMP = STATE / "tmp"
+SLOTS = STATE / "slots"
+
+# Limits, so a slow or huge source, or a burst of links, can't take the machine.
+MAX_RUNNING = 2                  # downloads at the same time; the rest wait
+MAX_ACTIVE = 12                  # running plus waiting; more are refused
+MAX_RUNTIME = 2 * 3600           # seconds one download may take
+MAX_BYTES = 8 * 1024**3          # bytes one download may write
+MIN_FREE = 1024**3               # stop when the disk has less than this left
+GIF_MAX_SECONDS = 60             # of video turned into a GIF
+GIF_MAX_BYTES = 100 * 1024**2
+GIF_TIMEOUT = 10 * 60
 
 SAVE_AS = ("video", "gif", "audio")
 QUALITIES = ("best", "2160", "1440", "1080", "720", "480")
@@ -250,7 +264,7 @@ def clipboard_text() -> str:
 def private_state() -> None:
     """Keep URL/job histories private and migrate earlier installations."""
     STATE.mkdir(parents=True, exist_ok=True, mode=0o700)
-    for directory in (STATE, JOBS, THUMBS, TMP):
+    for directory in (STATE, JOBS, THUMBS, TMP, SLOTS):
         try:
             directory.chmod(0o700)
         except FileNotFoundError:
@@ -378,6 +392,61 @@ def new_job(info: dict, save_as: str, s: dict) -> dict:
     return job
 
 
+def admit() -> str:
+    """Why a new download can't start now, or "" when it can."""
+    busy = sum(1 for j in all_jobs() if j.get("state") in ACTIVE)
+    if busy >= MAX_ACTIVE:
+        return f"{busy} downloads are already running or waiting. Try again when some finish."
+    return ""
+
+
+class admission_lock:
+    """Serialises the admit-then-create step, so a burst of links can't slip past the limit."""
+
+    def __enter__(self):
+        private_state()
+        self.fd = os.open(STATE / "admit.lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+        fcntl.flock(self.fd, fcntl.LOCK_EX)
+
+    def __exit__(self, *_):
+        os.close(self.fd)
+
+
+def take_slot(canceled) -> int | None:
+    """Wait for one of MAX_RUNNING slots; the lock is held until the worker exits."""
+    private_state()
+    SLOTS.mkdir(parents=True, exist_ok=True, mode=0o700)
+    while True:
+        for i in range(MAX_RUNNING):
+            fd = os.open(SLOTS / f"{i}.lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                return fd
+            except BlockingIOError:
+                os.close(fd)
+        if canceled():
+            return None
+        time.sleep(1)
+
+
+def dir_size(path: Path) -> int:
+    total = 0
+    for root, _, names in os.walk(path):
+        for n in names:
+            try:
+                total += os.lstat(os.path.join(root, n)).st_size
+            except OSError:
+                pass
+    return total
+
+
+def disk_free(path: Path) -> int:
+    try:
+        return shutil.disk_usage(path).free
+    except OSError:
+        return MIN_FREE
+
+
 def spawn(jid: str) -> None:
     subprocess.Popen(
         [sys.executable, os.path.realpath(__file__), "_run", jid],
@@ -412,6 +481,7 @@ def ytdlp_command(job: dict, out_dir: Path, tmp_dir: Path, as_video_for_gif: boo
         "yt-dlp", "--ignore-config", "--no-playlist", "-I", "1:10",
         "--newline", "--progress", "--quiet", "--no-simulate", "--no-mtime",
         "--trim-filenames", "180",
+        "--max-filesize", str(MAX_BYTES), "--socket-timeout", "30",
         "--progress-template", "download:SNAGP %(progress._percent_str)s|%(progress._speed_str)s|%(progress._eta_str)s",
         "--print", "video:SNAGM %(.{title,uploader,extractor_key,duration,id})j",
         "--print", "after_move:SNAGF %(filepath)s",
@@ -469,6 +539,7 @@ class Worker:
         self.job = read_job(jid)
         self.last_write = 0.0
         self.proc: subprocess.Popen | None = None
+        self.limit = ""
 
     def canceled(self) -> bool:
         cur = read_job(self.jid)
@@ -502,13 +573,20 @@ class Worker:
         if not shutil.which("yt-dlp"):
             return self.fail("yt-dlp is not installed (install the yt-dlp package)")
 
+        self.save(force=True, pid=os.getpid())  # waiting, alive
+        if take_slot(self.canceled) is None:
+            return
         self.save(force=True, state="downloading", pid=os.getpid(), percent=0, error="", files=[], size=0, thumb="", finished=0)
         # GIFs are made from a video downloaded next to the job, then converted.
         dl_dir = tmp_dir / "video" if gif else out_dir
         cmd = ytdlp_command(self.job, dl_dir, tmp_dir, gif)
         files, errors = [], []
-        self.proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, errors="replace", bufsize=1)
+        self.proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, errors="replace", bufsize=1,
+                                     process_group=0)
         import threading
+
+        w = threading.Thread(target=self.watch, args=(files, tmp_dir, out_dir), daemon=True)
+        w.start()
 
         def read_err():
             for line in self.proc.stderr:
@@ -544,8 +622,15 @@ class Worker:
                 files.append(line[6:])
         code = self.proc.wait()
         t.join(timeout=2)
+        self.proc.stdout.close()
+        self.proc.stderr.close()
         if self.canceled():
             return
+        if self.limit:
+            for f in files:
+                if os.path.isfile(f) and not Path(f).is_relative_to(tmp_dir):
+                    os.unlink(f)
+            return self.fail(self.limit)
         files = [f for f in files if os.path.isfile(f)]
         if code != 0 and not files:
             return self.fail(friendly_error(errors, self.job))
@@ -579,12 +664,57 @@ class Worker:
             return dest
         w, fps = int(o["gifWidth"]), int(o["gifFps"])
         vf = f"fps={fps},scale='min({w},iw)':-2:flags=lanczos,split[a][b];[a]palettegen=stats_mode=diff[p];[b][p]paletteuse=dither=sierra2_4a"
-        r = subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-y", "-i", str(src), "-vf", vf, "-loop", "0", str(dest)],
-                           capture_output=True, text=True)
+        if disk_free(out_dir) < MIN_FREE:
+            errors.append("the disk is almost full")
+            return None
+        cmd = ["ffmpeg", "-nostdin", "-v", "error", "-y", "-t", str(GIF_MAX_SECONDS), "-i", str(src),
+               "-vf", vf, "-loop", "0", "-fs", str(GIF_MAX_BYTES), str(dest)]
+        try:
+            r = subprocess.run(cmd, capture_output=True, text=True, timeout=GIF_TIMEOUT)
+        except subprocess.TimeoutExpired:
+            dest.unlink(missing_ok=True)
+            errors.append(f"it took longer than {GIF_TIMEOUT // 60} minutes")
+            return None
         if r.returncode != 0 or not dest.exists():
+            dest.unlink(missing_ok=True)
             errors += [l for l in r.stderr.splitlines() if l.strip()][-3:]
             return None
+        if dest.stat().st_size >= GIF_MAX_BYTES:
+            dest.unlink(missing_ok=True)
+            errors.append(f"it would be over {GIF_MAX_BYTES // 1024**2} MB; try a smaller GIF width")
+            return None
         return dest
+
+    def watch(self, files: list[str], tmp_dir: Path, out_dir: Path) -> None:
+        """Stop yt-dlp when the download runs too long, grows too big or the disk fills up."""
+        start = time.monotonic()
+        while self.proc and self.proc.poll() is None:
+            if time.monotonic() - start > MAX_RUNTIME:
+                self.limit = f"Stopped: took longer than {MAX_RUNTIME // 3600} hours"
+            elif dir_size(tmp_dir) + sum(os.path.getsize(f) for f in list(files)
+                                        if os.path.isfile(f) and not Path(f).is_relative_to(tmp_dir)) > MAX_BYTES:
+                self.limit = f"Stopped: bigger than {MAX_BYTES // 1024**3} GB"
+            elif min(disk_free(out_dir), disk_free(tmp_dir)) < MIN_FREE:
+                self.limit = "Stopped: the disk is almost full"
+            if self.limit:
+                self.kill_proc()
+                return
+            time.sleep(2)
+
+    def kill_proc(self) -> None:
+        """yt-dlp runs in its own process group, with the ffmpeg it starts."""
+        if not self.proc or self.proc.poll() is not None:
+            return
+        try:
+            os.killpg(self.proc.pid, signal.SIGTERM)
+            self.proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            try:
+                os.killpg(self.proc.pid, signal.SIGKILL)
+            except OSError:
+                pass
+        except OSError:
+            pass
 
     def thumbnail(self, f: str) -> str:
         THUMBS.mkdir(parents=True, exist_ok=True)
@@ -611,8 +741,7 @@ class Worker:
             notify(["--urgency=normal"], "Snag failed", msg)
 
     def stop(self) -> None:
-        if self.proc and self.proc.poll() is None:
-            self.proc.terminate()
+        self.kill_proc()
         raise SystemExit(0)
 
 
@@ -762,8 +891,14 @@ def cmd_get(args: list[str]) -> int:
             print(prev["id"])
             return 0
     JOBS.mkdir(parents=True, exist_ok=True)
-    reap(all_jobs())
-    job = new_job(info, save_as, s)
+    with admission_lock():
+        reap(all_jobs())
+        why = admit()
+        if why:
+            if not quiet:
+                notify([], "Snag is busy", why)
+            return die(why)
+        job = new_job(info, save_as, s)
     prune(s["keep"])
     spawn(job["id"])
     if not quiet and s["notify"]:
@@ -865,8 +1000,14 @@ def cmd_retry(args: list[str]) -> int:
     job = need_job(args)
     if job["state"] in ACTIVE:
         return 0
-    job.update(state="queued", percent=0, error="", created=time.time(), pid=0)
-    write_json(job_path(job["id"]), job)
+    with admission_lock():
+        reap(all_jobs())
+        why = admit()
+        if why:
+            notify([], "Snag is busy", why)
+            return die(why)
+        job.update(state="queued", percent=0, error="", created=time.time(), pid=0)
+        write_json(job_path(job["id"]), job)
     spawn(job["id"])
     return 0
 
