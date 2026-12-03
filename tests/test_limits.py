@@ -54,6 +54,52 @@ class LimitsTest(unittest.TestCase):
         info = {"url": "https://example.invalid/v/1", "site": "Example", "kind": "page"}
         return snag.new_job(info, save_as, s)
 
+    def test_a_non_finite_number_in_the_settings_file_falls_back_to_the_default(self):
+        snag.CONFIG.write_text('{"maxMinutes": 1e999, "maxSizeMb": -1e999}')
+        s = snag.load_settings()
+        self.assertEqual((s["maxMinutes"], s["maxSizeMb"]), (5, 1024))
+
+    def test_cancel_while_the_worker_holds_the_admission_lock_cannot_deadlock(self):
+        # The SIGTERM handler runs on the main thread, possibly inside save()'s locked block.
+        job = self.job()
+        job["state"] = "canceled"
+        snag.write_json(snag.job_path(job["id"]), job)
+        w = self.worker(job)
+        result = []
+
+        def main_thread_in_save():
+            with snag.admission_lock():
+                try:
+                    w.stop()
+                except SystemExit:
+                    result.append("stopped")
+
+        import threading
+        t = threading.Thread(target=main_thread_in_save, daemon=True)
+        t.start()
+        t.join(10)
+        self.assertFalse(t.is_alive(), "the handler waited on its own lock")
+        self.assertEqual(result, ["stopped"])
+        with snag.admission_lock():  # and the lock is free again
+            pass
+
+    def test_a_second_stop_signal_does_not_cut_a_cleanup_short(self):
+        job = self.job()
+        w = self.worker(job)
+        w.aborted = True  # an abort is under way
+        w.stop()  # returns instead of raising SystemExit through it
+        w.abort_done = True
+        with self.assertRaises(SystemExit):
+            w.stop()
+
+    def test_a_worker_started_for_a_replaced_run_does_nothing(self):
+        job = self.job()
+        w = snag.Worker(job["id"], "stale-run")
+        self.assertIsNone(w.job)
+        w.run()  # returns at once
+        self.assertEqual(snag.read_job(job["id"])["state"], job["state"])
+        self.assertIsNotNone(snag.Worker(job["id"], job["run"]).job)
+
     def test_defaults_and_settings_are_clamped(self):
         s = snag.load_settings()
         self.assertEqual((s["maxMinutes"], s["maxSizeMb"], s["minFreeGb"], s["parallel"]), (5, 1024, 2, 2))
@@ -337,6 +383,59 @@ class LimitsTest(unittest.TestCase):
             w.commit(stage / "clip.mp4", self.out)
         self.assertEqual({p.read_bytes() for p in self.out.iterdir()}, {b"theirs"})
         self.assertEqual(w.outputs, [])
+
+    def _commit_while_another_program_takes_the_name(self, cross=False, no_renameat2=False):
+        """Another program writes clip.mp4 right after Snag picked that name, just before the
+        move: what it wrote must survive, and Snag's file goes beside it."""
+        self.out.mkdir()
+        stage = Path(self.dir.name) / "stage"
+        stage.mkdir()
+        (stage / "clip.mp4").write_bytes(b"mine")
+        w = self.worker(self.job())
+        real_save = w.save
+
+        def save_then_race(*a, **kw):
+            real_save(*a, **kw)
+            target = self.out / "clip.mp4"
+            if any(r["path"] == str(target) for r in w.reserved) and not target.exists():
+                target.write_bytes(b"theirs")
+        patches = [patch.object(w, "save", side_effect=save_then_race),
+                   patch.object(snag, "same_disk", return_value=not cross)]
+        if no_renameat2:
+            patches.append(patch.object(snag, "_renameat2_noreplace", return_value=False))
+        for p in patches:
+            p.start()
+        try:
+            dest = w.commit(stage / "clip.mp4", self.out)
+        finally:
+            for p in reversed(patches):
+                p.stop()
+        self.assertEqual((self.out / "clip.mp4").read_bytes(), b"theirs")
+        self.assertEqual((dest.name, dest.read_bytes()), ("clip (2).mp4", b"mine"))
+        self.assertEqual(sorted(p.name for p in self.out.iterdir()), ["clip (2).mp4", "clip.mp4"])
+        w.remove_outputs()  # a cancel afterwards removes only Snag's own file
+        self.assertEqual([p.name for p in self.out.iterdir()], ["clip.mp4"])
+
+    def test_a_file_another_program_writes_at_the_last_moment_is_never_replaced(self):
+        self._commit_while_another_program_takes_the_name()
+
+    def test_never_replaced_without_renameat2_either(self):
+        self._commit_while_another_program_takes_the_name(no_renameat2=True)
+
+    def test_never_replaced_when_copying_to_another_disk(self):
+        self._commit_while_another_program_takes_the_name(cross=True)
+
+    def test_where_no_atomic_way_exists_the_file_is_not_saved(self):
+        self.out.mkdir()
+        stage = Path(self.dir.name) / "stage"
+        stage.mkdir()
+        (stage / "clip.mp4").write_bytes(b"mine")
+        w = self.worker(self.job())
+        with patch.object(snag, "_renameat2_noreplace", return_value=False), \
+                patch.object(snag.os, "link", side_effect=PermissionError(1, "no hard links")), \
+                self.assertRaises(OSError):
+            w.commit(stage / "clip.mp4", self.out)
+        self.assertEqual(list(self.out.iterdir()), [])
 
     def test_a_download_named_like_an_existing_file_is_saved_beside_it(self):
         fake_tool(self.bin, "yt-dlp", (

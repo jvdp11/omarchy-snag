@@ -134,7 +134,7 @@ def validate(s: dict) -> dict:
                         ("maxSizeMb", 50, 32768), ("minFreeGb", 1, 100), ("parallel", 1, 4)):
         try:
             s[key] = max(lo, min(hi, int(s[key])))
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             s[key] = DEFAULTS[key]
     for key in ("perSite", "notify"):
         s[key] = bool(s.get(key))
@@ -423,6 +423,40 @@ def remove_if_ours(r) -> None:
             pass
 
 
+def _renameat2_noreplace(src: Path, dest: Path) -> bool:
+    """rename(2) that fails with EEXIST instead of replacing dest. False when the kernel or
+    the file system doesn't offer it."""
+    try:
+        import ctypes
+        libc = ctypes.CDLL(None, use_errno=True)
+        fn = libc.renameat2
+    except (OSError, AttributeError):
+        return False
+    fn.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
+    at_fdcwd, rename_noreplace = -100, 1
+    if fn(at_fdcwd, os.fsencode(src), at_fdcwd, os.fsencode(dest), rename_noreplace) == 0:
+        return True
+    err = ctypes.get_errno()
+    if err in (errno.EINVAL, errno.ENOSYS, errno.ENOTSUP, errno.EOPNOTSUPP):
+        return False
+    raise OSError(err, os.strerror(err), str(dest))
+
+
+def publish(src: Path, dest: Path) -> None:
+    """Put src at dest in one atomic step that never replaces anything: FileExistsError when
+    dest exists, whoever made it. Where the file system has no no-replace rename, a hard
+    link is just as atomic; where it has neither, the file is not saved."""
+    if _renameat2_noreplace(src, dest):
+        return
+    try:
+        os.link(src, dest, follow_symlinks=False)
+    except FileExistsError:
+        raise
+    except OSError as e:
+        raise OSError(e.errno, "The download folder can't take a file without risking replacing one", str(dest)) from e
+    os.unlink(src)
+
+
 def clean_tmp(job: dict) -> None:
     """Remove a download's work folder(s): in the state folder, or beside the output."""
     jid = job.get("id") or ""
@@ -542,15 +576,31 @@ def admit(s: dict | None = None) -> str:
 
 
 class admission_lock:
-    """Serialises the admit-then-create step, so a burst of links can't slip past the limit."""
+    """Serialises the admit-then-create step, so a burst of links can't slip past the limit.
+
+    Reentrant per thread: a worker's SIGTERM handler runs on the main thread, possibly while
+    that thread holds the lock, and then takes it again on the same open file (flock on a
+    file it already holds returns at once) instead of waiting on itself forever. Other
+    threads and processes use their own open file, so they still wait their turn."""
+
+    _held = threading.local()
 
     def __enter__(self):
-        private_state()
-        self.fd = os.open(STATE / "admit.lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
-        fcntl.flock(self.fd, fcntl.LOCK_EX)
+        held = admission_lock._held
+        if getattr(held, "fd", None) is None:
+            private_state()
+            held.depth = 0
+            held.fd = os.open(STATE / "admit.lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+        held.depth += 1
+        fcntl.flock(held.fd, fcntl.LOCK_EX)
 
     def __exit__(self, *_):
-        os.close(self.fd)
+        held = admission_lock._held
+        held.depth -= 1
+        if held.depth <= 0:
+            fd, held.fd = held.fd, None
+            if fd is not None:
+                os.close(fd)
 
 
 def take_slot(canceled) -> int | None:
@@ -681,9 +731,11 @@ def disk_free(path: Path) -> int:
         return 1 << 62  # unknown: don't stop for it
 
 
-def spawn(jid: str) -> None:
+def spawn(job: dict) -> None:
+    """Start the worker for this run of the job: the run token is passed along, so a worker
+    started for a run that a retry has since replaced exits instead of taking over."""
     subprocess.Popen(
-        [sys.executable, os.path.realpath(__file__), "_run", jid],
+        [sys.executable, os.path.realpath(__file__), "_run", job["id"], str(job.get("run") or "")],
         stdin=subprocess.DEVNULL,
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
@@ -768,10 +820,12 @@ def friendly_error(lines: list[str], job: dict) -> str:
 
 
 class Worker:
-    def __init__(self, jid: str):
+    def __init__(self, jid: str, run_id: str | None = None):
         self.jid = jid
         self.job = read_job(jid)
         self.run_id = self.job.get("run") if self.job else None
+        if run_id and run_id != self.run_id:
+            self.job = None  # started for a run that has since been replaced: nothing to do
         self.last_write = 0.0
         self.proc: subprocess.Popen | None = None
         self.limit = ""
@@ -779,6 +833,7 @@ class Worker:
         self.group_lock = threading.RLock()  # yt-dlp is reaped only under it; reentrant for the SIGTERM handler
         self.abort_lock = threading.RLock()
         self.aborted = False
+        self.abort_done = False
         self.files: list[str] = []      # what yt-dlp reported as finished
         self.outputs: list[str] = []    # names this job reserved in the download folder: only these are ever removed
         self.reserved: list[dict] = []  # the same, with device and inode, kept in the job file for reap
@@ -1026,10 +1081,12 @@ class Worker:
     def commit(self, src: Path, out_dir: Path) -> Path:
         """Move a finished file into the download folder without ever replacing a file there.
 
-        The name is reserved first by creating it exclusively (O_EXCL), so neither an existing
-        file nor another download can hold it; the file is then renamed onto that placeholder.
-        When out_dir is on another file system (e.g. extractor_key switched perSite onto a mount),
-        the file is staged onto out_dir first after checking free space, then renamed into place.
+        Each name is taken with an atomic no-replace move (see publish): if anything, from
+        Snag or any other program, is already there or appears there first, the move fails
+        and the next name is tried. Nothing is ever renamed onto an existing path. The name and
+        the file's inode are recorded before the move, so a cancel, or reap after a crash,
+        removes it only while it is still this file. When out_dir is on another file system,
+        the file is first copied to a private part file beside it (recorded the same way).
         When no free name is left, the file is not saved rather than replacing anything."""
         out_dir.mkdir(parents=True, exist_ok=True)
         src_st = os.stat(src)
@@ -1038,36 +1095,60 @@ class Worker:
         if disk_free(out_dir) - (src_st.st_size if cross else 0) < min_free:
             self.limit = f"Stopped: less than {min_free // 1024**3} GB left on the disk"
             raise OSError(errno.ENOSPC, self.limit)
+        name = src  # the names come from the finished file, not from a part file
+        if cross:
+            src = self.copy_beside(src, out_dir)
+            src_st = os.stat(src)
+        try:
+            return self.take_name(src, src_st, name, out_dir)
+        finally:
+            if cross and src.exists():  # not published: the part file goes
+                remove_if_ours({"path": str(src), "dev": src_st.st_dev, "inos": [src_st.st_ino]})
+                self.reserved = [r for r in self.reserved if r.get("path") != str(src)]
+
+    def take_name(self, src: Path, src_st: os.stat_result, name: Path, out_dir: Path) -> Path:
         for n in range(1, MAX_NAMES + 1):
-            dest = out_dir / (src.name if n == 1 else f"{src.stem} ({n}){src.suffix}")
-            try:
-                fd = os.open(dest, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644)
-            except FileExistsError:
-                continue
-            ph = os.fstat(fd)
-            os.close(fd)
-            self.outputs.append(str(dest))  # ours from here on, so a cancel cleans it up too
-            record = {"path": str(dest), "dev": ph.st_dev, "inos": [ph.st_ino, src_st.st_ino]}
+            dest = out_dir / (name.name if n == 1 else f"{name.stem} ({n}){name.suffix}")
+            record = {"path": str(dest), "dev": src_st.st_dev, "inos": [src_st.st_ino]}
             self.reserved.append(record)
             self.save(force=True, reserved=self.reserved)
-            if cross:
-                part = out_dir / f".snag-{self.jid}-{n}.part"
-                try:
-                    pfd = os.open(part, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
-                    with os.fdopen(pfd, "wb") as dst_f, open(src, "rb") as src_f:
-                        shutil.copyfileobj(src_f, dst_f)
-                    part_st = os.lstat(part)
-                    record["inos"].append(part_st.st_ino)
-                    self.save(force=True, reserved=self.reserved)
-                    os.replace(part, dest)
-                    src.unlink(missing_ok=True)
-                except BaseException:
-                    part.unlink(missing_ok=True)
-                    raise
-            else:
-                os.replace(src, dest)
+            try:
+                publish(src, dest)
+            except FileExistsError:
+                self.reserved.remove(record)
+                continue
+            self.outputs.append(str(dest))
             return dest
-        raise FileExistsError(errno.EEXIST, f"no free name for {src.name}")
+        self.save(force=True, reserved=self.reserved)
+        raise FileExistsError(errno.EEXIST, f"no free name for {name.name}")
+
+    def copy_beside(self, src: Path, out_dir: Path) -> Path:
+        """Copy a finished file to a new part file in out_dir (another file system), recorded
+        before any byte is written so a cancel or reap removes it; the work copy is dropped."""
+        part = out_dir / f".snag-{self.jid}-{os.urandom(4).hex()}.part"
+        fd = os.open(part, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+        st = os.fstat(fd)
+        record = {"path": str(part), "dev": st.st_dev, "inos": [st.st_ino]}
+        self.reserved.append(record)
+        dst_f = os.fdopen(fd, "wb")
+        try:
+            self.save(force=True, reserved=self.reserved)
+            with dst_f, open(src, "rb") as src_f:
+                while True:
+                    if time.monotonic() > self.deadline:
+                        self.limit = f"Stopped at the {job_limits(self.job)[0] // 60}-minute limit"
+                        raise OSError(errno.ETIME, self.limit)
+                    chunk = src_f.read(1 << 20)
+                    if not chunk:
+                        break
+                    dst_f.write(chunk)
+        except BaseException:
+            dst_f.close()
+            remove_if_ours(record)
+            self.reserved.remove(record)
+            raise
+        src.unlink(missing_ok=True)
+        return part
 
     def remove_outputs(self) -> None:
         """Delete what this download saved in the download folder (a stop or cancel keeps nothing).
@@ -1091,19 +1172,22 @@ class Worker:
             if self.aborted:
                 return
             self.aborted = True
-        self.kill_proc()
-        if self.proc:
-            self.kill_strays()
-        self.remove_outputs()
-        self.release_slot()
-        with admission_lock():
-            cur = read_job(self.jid)
-            superseded = self.superseded(cur)
-            if not superseded:
-                clean_tmp(self.job)
-            if cur and cur.get("state") == "canceled" and not superseded:
-                cur.update(pid=0, reserved=[])
-                write_json(job_path(self.jid), cur)
+        try:
+            self.kill_proc()
+            if self.proc:
+                self.kill_strays()
+            self.remove_outputs()
+            self.release_slot()
+            with admission_lock():
+                cur = read_job(self.jid)
+                superseded = self.superseded(cur)
+                if not superseded:
+                    clean_tmp(self.job)
+                if cur and cur.get("state") == "canceled" and not superseded:
+                    cur.update(pid=0, reserved=[])
+                    write_json(job_path(self.jid), cur)
+        finally:
+            self.abort_done = True
 
     def read_out(self, files: list[str]) -> None:
         """yt-dlp's output: progress, metadata and finished files (in its own thread, so a
@@ -1249,6 +1333,8 @@ class Worker:
             notify(["--urgency=normal"], "Snag failed", msg)
 
     def stop(self) -> None:
+        if self.aborted and not self.abort_done:
+            return  # a cleanup is already under way: let it finish rather than cut it short
         self.abort()
         raise SystemExit(0)
 
@@ -1425,7 +1511,7 @@ def cmd_get(args: list[str]) -> int:
             return die(why)
         job = new_job(info, save_as, s)
     prune(s["keep"])
-    spawn(job["id"])
+    spawn(job)
     if not quiet and s["notify"]:
         what = {"gif": "GIF", "audio": "audio"}.get(save_as, "video")
         notify(["--expire-time=2500", "--transient"], f"Snagging {what}", f"{info['site']} · {info['url']}")
@@ -1562,7 +1648,7 @@ def cmd_retry(args: list[str]) -> int:
                    pid=0, limit=False, reserved=[])
         job["options"].update(limits_of(load_settings()))  # retry under the limits as they are now
         write_json(job_path(job["id"]), job)
-    spawn(job["id"])
+    spawn(job)
     return 0
 
 
@@ -1653,7 +1739,7 @@ def main(argv: list[str]) -> int:
     cmd = argv[0] if argv else "get"
     rest = argv[1:]
     if cmd == "_run":
-        Worker(rest[0]).run()
+        Worker(rest[0], rest[1] if len(rest) > 1 else None).run()
         return 0
     if cmd == "_limit":
         job = read_job(rest[0])
