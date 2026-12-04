@@ -17,7 +17,6 @@ Item {
 
   readonly property string home: String(Quickshell.env("HOME") || "")
   readonly property string bin: decodeURIComponent(String(Qt.resolvedUrl("bin/snag")).replace(/^file:\/\//, ""))
-  readonly property string settingsPath: home + "/.config/omarchy/omarchy-snag.json"
 
   // ---- Settings (keep in sync with DEFAULTS in bin/snag) -------------------
   readonly property var defaults: ({
@@ -35,49 +34,23 @@ Item {
     return v === undefined || v === null ? defaults[name] : v
   }
 
-  function validateSettings(raw) {
-    var next = {}
-    for (var k in defaults) next[k] = (raw && raw[k] !== undefined && raw[k] !== null) ? raw[k] : defaults[k]
-    function pick(key, allowed) {
-      if (allowed.indexOf(next[key]) < 0) next[key] = defaults[key]
-    }
-    pick("saveAs", ["video", "gif", "audio"])
-    pick("quality", ["best", "2160", "1440", "1080", "720", "480"])
-    pick("format", ["compatible", "original"])
-    pick("clipboard", ["off", "suggest", "auto"])
-    pick("afterDownload", ["nothing", "copy-file", "copy-path", "open", "reveal"])
-    pick("cookies", ["off", "chromium", "brave", "chrome", "firefox", "vivaldi", "edge", "opera"])
-    var ranges = {
-      gifWidth: [120, 1280], gifFps: [5, 30], keep: [5, 500], maxMinutes: [1, 240],
-      maxSizeMb: [50, 32768], minFreeGb: [1, 100], parallel: [1, 4]
-    }
-    for (var rk in ranges) {
-      var n = parseInt(next[rk], 10)
-      next[rk] = isNaN(n) ? defaults[rk] : Math.max(ranges[rk][0], Math.min(ranges[rk][1], n))
-    }
-    next.perSite = typeof next.perSite === "boolean" ? next.perSite : defaults.perSite
-    next.notify = typeof next.notify === "boolean" ? next.notify : defaults.notify
-    if (typeof next.folder !== "string") next.folder = ""
-    if (typeof next.filename !== "string" || next.filename.indexOf("%(ext)s") < 0
-        || next.filename.indexOf("/") >= 0 || next.filename.length > 200)
-      next.filename = defaults.filename
-    return next
-  }
-
+  property bool settingsLoaded: false
+  property string settingsDigest: ""
+  property var pendingSettings: ({})
   function setSetting(name, value) {
-    if (!(name in defaults)) return
-    var next = {}
-    for (var k in defaults) next[k] = setting(k)
-    next[name] = value
-    next = validateSettings(next)
-    settings = next
-    settingsFile.setText(JSON.stringify(next, null, 2) + "\n")
+    if (!Object.prototype.hasOwnProperty.call(defaults, name)) return
+    pendingSettings[name] = value
+    flushSettings()
   }
 
-  function loadSettings(text) {
-    var raw = {}
-    try { raw = JSON.parse(text) } catch (e) { raw = {} }
-    settings = validateSettings(raw && typeof raw === "object" ? raw : {})
+  function flushSettings() {
+    if (settingsProc.running) return
+    var keys = Object.keys(pendingSettings)
+    if (!keys.length) return
+    var name = keys[0]
+    settingsProc.command = [root.bin, "settings", "set", name, String(pendingSettings[name])]
+    delete pendingSettings[name]
+    settingsProc.running = true
   }
 
   // ---- Downloads -------------------------------------------------------------
@@ -97,10 +70,19 @@ Item {
   function onListing(line) {
     var data
     try { data = JSON.parse(line) } catch (e) { return }
-    if (!data || !Array.isArray(data.jobs)) return
+    if (!data || !Array.isArray(data.jobs) || !data.settings || typeof data.settings !== "object") return
+    var digest = JSON.stringify(data.settings)
+    if (!settingsLoaded || digest !== settingsDigest) {
+      settingsDigest = digest
+      settings = data.settings
+      settingsLoaded = true
+    }
     var next = {}
-    for (var i = 0; i < data.jobs.length; i++) {
+    var listed = []
+    for (var i = 0; i < Math.min(data.jobs.length, 514); i++) {
       var j = data.jobs[i]
+      if (!j || typeof j.id !== "string" || !/^[0-9]{8}-[0-9]{6}-[0-9a-f]{4}$/.test(j.id)) continue
+      listed.push(j)
       var before = seenStates[j.id]
       if (before !== undefined && before !== j.state && (j.state === "done" || j.state === "error")) {
         flash = j.state
@@ -109,7 +91,7 @@ Item {
       next[j.id] = j.state
     }
     seenStates = next
-    jobs = data.jobs
+    jobs = listed
   }
 
   function hasDownloaded(url, saveAs) {
@@ -141,22 +123,22 @@ Item {
   function onClipboard(line) {
     var info
     try { info = JSON.parse(line) } catch (e) { return }
-    if (!info || typeof info.url !== "string") return
+    if (!settingsLoaded || clipboardMode === "off" || !info || typeof info.url !== "string"
+        || info.url.length > 2048 || typeof info.known !== "boolean") return
     var first = !clipPrimed
     clipPrimed = true
-    primeClip.stop()
     if (info.url === clipLink.url) return
     clipLink = info
     // The link already there when the shell started is not a new copy.
     // A link that is downloading or already saved is left alone, and auto mode starts at
     // most autoPerMinute downloads a minute, however fast links are copied.
-    if (!first && clipboardMode === "auto" && info.known && info.auto
+    if (!first && clipboardMode === "auto" && info.known && info.auto === true
         && !isActive(info.url, setting("saveAs")) && !hasDownloaded(info.url, setting("saveAs"))) {
       var now = Date.now()
       autoTimes = autoTimes.filter(function(t) { return now - t < 60000 })
       if (autoTimes.length >= autoPerMinute) return
       autoTimes = autoTimes.concat([now])
-      grab(info.url, "")
+      run(["get", "--auto", "--", info.url])
     }
   }
 
@@ -165,13 +147,14 @@ Item {
 
   function grab(url, saveAs) {
     // Explicit subcommand and "--": the text is a link, never a snag command or option.
+    if (typeof url !== "string" || url.length > 8192) return
     var args = ["get"]
     if (saveAs) args.push("--as", saveAs)
-    if (url) args.push("--", url)
+    args.push("--", url)
     run(args)
     if (url && url === clipLink.url) dismissedUrl = url
   }
-  function grabClipboard(saveAs) { grab("", saveAs) }
+  function grabClipboard(saveAs) { run(saveAs ? ["get", "--as", saveAs] : ["get"]) }
   function dismissSuggestion() { dismissedUrl = clipLink.url }
   function cancel(id) { run(["cancel", id]) }
   function retry(id) { run(["retry", id]) }
@@ -186,20 +169,14 @@ Item {
   // ---- Processes -------------------------------------------------------------
   property string ytdlpVersion: ""
 
-  FileView {
-    id: settingsFile
-    path: root.settingsPath
-    printErrors: false
-    atomicWrites: true
-    watchChanges: true
-    onLoaded: root.loadSettings(text())
-    onLoadFailed: root.loadSettings("")
-    onFileChanged: reload()
+  Process {
+    id: settingsProc
+    onExited: Qt.callLater(root.flushSettings)
   }
 
   Process {
     id: listProc
-    command: [root.bin, "list", "--watch"]
+    command: [root.bin, "list", "--watch", "--with-settings"]
     running: root.home !== ""
     stdout: SplitParser { onRead: function(line) { root.onListing(line) } }
     onExited: restartList.start()
@@ -208,19 +185,17 @@ Item {
 
   Process {
     id: clipProc
-    command: ["wl-paste", "--type", "text", "--watch", root.bin, "detect", "--stdin"]
-    running: root.clipboardMode !== "off"
+    command: ["wl-paste", "--type", "text", "--watch", root.bin, "detect", "--watch-clipboard"]
+    running: root.settingsLoaded && root.clipboardMode !== "off" && !restartClip.running
     stdout: SplitParser { onRead: function(line) { root.onClipboard(line) } }
-    onRunningChanged: {
-      if (running) primeClip.restart()
-      else { primeClip.stop(); root.clipPrimed = false; root.clipLink = root.noLink }
+    onRunningChanged: if (!running) {
+      root.clipPrimed = false
+      root.clipLink = root.noLink
     }
-    onExited: if (root.clipboardMode !== "off") restartClip.start()
+    onExited: if (root.settingsLoaded && root.clipboardMode !== "off") restartClip.start()
   }
-  // When the clipboard is empty or non-text at startup, wl-paste emits nothing until the
-  // user actually copies text; prime after a moment so that first copy is not ignored.
-  Timer { id: primeClip; interval: 800; running: clipProc.running; onTriggered: root.clipPrimed = true }
-  Timer { id: restartClip; interval: 3000; onTriggered: clipProc.running = root.clipboardMode !== "off" }
+  // Only an observed event establishes the baseline; a slow initial offer never auto-downloads.
+  Timer { id: restartClip; interval: 3000 }
 
   Process {
     id: folderProc
@@ -259,8 +234,6 @@ Item {
     function grabClipboard(): void { root.grabClipboard("") }
     function openFolder(): void { root.openFolder() }
     function showLimits(): void { root.limitsRequested() }
-    function status(): string {
-      return JSON.stringify({ active: root.activeCount, progress: root.progress, clipboard: root.clipLink, folder: root.folder })
-    }
+    function status(): string { return JSON.stringify({ active: root.activeCount, progress: root.progress }) }
   }
 }

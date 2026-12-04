@@ -32,8 +32,10 @@ import os
 import re
 import shutil
 import signal
+import stat
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import urllib.parse
@@ -41,7 +43,8 @@ from pathlib import Path
 
 HOME = Path.home()
 CONFIG = HOME / ".config/omarchy/omarchy-snag.json"
-STATE = Path(os.environ.get("XDG_STATE_HOME") or HOME / ".local/state") / "omarchy-snag"
+_state_home = Path(os.environ.get("XDG_STATE_HOME", ""))
+STATE = (_state_home if _state_home.is_absolute() else HOME / ".local/state") / "omarchy-snag"
 JOBS = STATE / "jobs"
 THUMBS = STATE / "thumbs"
 TMP = STATE / "tmp"
@@ -54,6 +57,11 @@ GIF_MAX_BYTES = 100 * 1024**2
 FFMPEG_MEMORY = 2 * 1024**3      # address space for each ffmpeg/ffprobe Snag runs itself
 MAX_NAMES = 1000                 # "name (2)" … tried before a file is saved under another name
 MAX_URL = 2048
+MAX_CLIPBOARD = 8192
+MAX_JOB_JSON = 1024 * 1024
+MAX_SETTINGS_JSON = 16 * 1024
+MAX_TOOL_LINE = 16 * 1024
+MAX_MEDIA_FILES = 10
 NOTIFY_SLOTS = 2                 # notifications waiting for a click; more go out without buttons
 NOTIFY_WAIT = 120                # seconds one of them waits
 
@@ -109,13 +117,17 @@ DEFAULTS = {
 def load_settings() -> dict:
     s = dict(DEFAULTS)
     try:
-        raw = json.loads(CONFIG.read_text())
+        raw = read_json(CONFIG, MAX_SETTINGS_JSON)
         if isinstance(raw, dict):
             for k, v in raw.items():
                 if k in DEFAULTS:
                     s[k] = v
-    except (OSError, ValueError):
+        else:
+            s["clipboard"] = "off"
+    except FileNotFoundError:
         pass
+    except (OSError, ValueError, RecursionError):
+        s["clipboard"] = "off"  # Don't start monitoring on unreadable or malformed settings.
     return validate(s)
 
 
@@ -134,14 +146,15 @@ def validate(s: dict) -> dict:
                         ("maxSizeMb", 50, 32768), ("minFreeGb", 1, 100), ("parallel", 1, 4)):
         try:
             s[key] = max(lo, min(hi, int(s[key])))
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             s[key] = DEFAULTS[key]
     for key in ("perSite", "notify"):
-        s[key] = bool(s.get(key))
-    if not isinstance(s.get("folder"), str):
+        if not isinstance(s.get(key), bool):
+            s[key] = DEFAULTS[key]
+    if not isinstance(s.get("folder"), str) or "\0" in s["folder"] or len(s["folder"]) > 4096:
         s["folder"] = ""
     name = s.get("filename")
-    if not isinstance(name, str) or "%(ext)s" not in name or "/" in name or len(name) > 200:
+    if not isinstance(name, str) or "%(ext)s" not in name or "/" in name or "\0" in name or len(name) > 200:
         s["filename"] = DEFAULTS["filename"]
     return s
 
@@ -194,10 +207,12 @@ SITES = [
 
 URL_RE = re.compile(r"https?://[^\s<>\"'`]+", re.I)
 BARE_RE = re.compile(r"(?<![\w@/.])((?:www\.|m\.|mobile\.)?(?:x|twitter|youtube|youtu|instagram|tiktok|reddit|bsky|vimeo)\.(?:com|be|app)/[^\s<>\"'`]+)", re.I)
+AUTO_HOSTS = frozenset(prefix + host for _, hosts, _ in SITES for host in hosts for prefix in ("", "www.", "m.", "mobile."))
 
 
 def find_url(text: str) -> str:
-    text = (text or "")[:8192]
+    if not text or len(text) > MAX_CLIPBOARD:
+        return ""
     m = URL_RE.search(text)
     if m:
         url = m.group(0)
@@ -237,44 +252,54 @@ def normalize(url: str, site: str | None) -> str:
         query = urllib.parse.urlencode({k: q[k][0] for k in ("v", "t") if k in q})
         if host == "youtube-nocookie.com":
             host = "youtube.com"
+    elif site == "Facebook" and "v" in q:
+        query = urllib.parse.urlencode({"v": q["v"][0]})
     elif site not in ("Instagram", "TikTok", "Threads", "Reddit", "Bluesky", "LinkedIn", "Facebook"):
         return url
     return urllib.parse.urlunsplit(("https", host, path, query, ""))
 
 
 def detect(text: str) -> dict:
+    no_link = {"url": "", "site": "", "kind": "none", "known": False}
     url = find_url(text)
-    if not url:
-        return {"url": "", "site": "", "kind": "none", "known": False}
+    if not url or any(not c.isprintable() or c == "\\" for c in url):
+        return no_link
     try:
         p = urllib.parse.urlsplit(url)
-    except ValueError:
-        return {"url": "", "site": "", "kind": "none", "known": False}
+        port = p.port
+        hostname = (p.hostname or "").encode("idna").decode("ascii")
+    except (ValueError, UnicodeError):
+        return no_link
+    if p.username is not None or not re.fullmatch(r"[a-z0-9-]+(?:\.[a-z0-9-]+)+\.?", hostname.lower()):
+        return no_link
     host = host_of(p)
-    if not host or "." not in host:
-        return {"url": "", "site": "", "kind": "none", "known": False}
     path = p.path or "/"
     ext = os.path.splitext(path.lower())[1]
     site, is_post = site_for(host, path)
+    trusted = p.scheme == "https" and port in (None, 443) and p.hostname in AUTO_HOSTS
     if ext in DIRECT_EXT:
-        # "auto": clipboard auto mode only trusts a recognised site, not any host ending in .mp4.
-        return {"url": url, "site": site or host, "kind": "gif" if ext in (".gif", ".gifv") else "file", "known": True, "auto": bool(site)}
+        return {"url": url, "site": site or host, "kind": "gif" if ext in (".gif", ".gifv") else "file", "known": True, "auto": trusted}
     if site:
-        return {"url": normalize(url, site), "site": site, "kind": "post" if is_post else "page", "known": is_post, "auto": is_post}
+        # A non-default port is part of an explicitly supplied destination.
+        return {"url": normalize(url, site) if port in (None, 443) else url, "site": site,
+                "kind": "post" if is_post else "page", "known": is_post, "auto": is_post and trusted}
     return {"url": url, "site": host, "kind": "page", "known": False}
 
 
 def clipboard_text() -> str:
     try:
-        types = subprocess.run(["wl-paste", "--list-types"], capture_output=True, text=True, timeout=2).stdout.split()
-        if not any(t.startswith("text/") or t in ("UTF8_STRING", "STRING", "TEXT") for t in types):
+        types = bounded_output(["wl-paste", "--list-types"], MAX_CLIPBOARD + 1, 2, require_complete=True)
+        offers = types.split()
+        if (len(types) > MAX_CLIPBOARD or b"x-kde-passwordManagerHint" in offers
+                or not any(t.startswith(b"text/") or t in (b"UTF8_STRING", b"STRING", b"TEXT") for t in offers)):
             return ""
-        return bounded_output(["wl-paste", "--no-newline", "--type", "text"], 8192, 2).decode("utf-8", "replace")
+        data = bounded_output(["wl-paste", "--no-newline", "--type", "text"], MAX_CLIPBOARD + 1, 2, require_complete=True)
+        return data.decode("utf-8", "replace") if len(data) <= MAX_CLIPBOARD else ""
     except Exception:
         return ""
 
 
-def bounded_output(cmd: list[str], limit: int, timeout: float) -> bytes:
+def bounded_output(cmd: list[str], limit: int, timeout: float, require_complete=False) -> bytes:
     """At most limit bytes of a command's output, within timeout; the command is then stopped."""
     import selectors
     proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
@@ -282,9 +307,10 @@ def bounded_output(cmd: list[str], limit: int, timeout: float) -> bytes:
     try:
         with selectors.DefaultSelector() as sel:
             sel.register(proc.stdout, selectors.EVENT_READ)
-            while len(out) < limit and (left := end - time.monotonic()) > 0:
-                if not sel.select(left):
-                    break
+            while len(out) < limit:
+                left = end - time.monotonic()
+                if left <= 0 or not sel.select(left):
+                    return b"" if require_complete else out
                 chunk = os.read(proc.stdout.fileno(), min(65536, limit - len(out)))
                 if not chunk:
                     break
@@ -299,37 +325,84 @@ def bounded_output(cmd: list[str], limit: int, timeout: float) -> bytes:
 # ---------------------------------------------------------------------------
 # Jobs
 
-def private_state() -> None:
-    """Keep URL/job histories private and migrate earlier installations."""
-    STATE.mkdir(parents=True, exist_ok=True, mode=0o700)
+def private_dir(directory: Path) -> None:
+    directory.mkdir(exist_ok=True, mode=0o700)
+    fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        info = os.fstat(fd)
+        if info.st_uid != os.getuid():
+            raise PermissionError(f"Not owned by the current user: {directory}")
+        if stat.S_IMODE(info.st_mode) != 0o700:
+            os.fchmod(fd, 0o700)
+            if stat.S_IMODE(os.fstat(fd).st_mode) != 0o700:
+                raise PermissionError(f"Cannot make directory private: {directory}")
+    finally:
+        os.close(fd)
+
+
+def open_regular(path: Path):
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    info = os.fstat(fd)
+    if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_nlink != 1:
+        os.close(fd)
+        raise OSError(errno.EINVAL, "Not a regular, privately owned file", path)
+    return os.fdopen(fd, "rb")
+
+
+def read_json(path: Path, limit: int):
+    def reject_constant(value):
+        raise ValueError(f"Non-JSON numeric constant: {value}")
+
+    def checked_float(value):
+        number = float(value)
+        if not math.isfinite(number):
+            raise ValueError("JSON number exceeds float range")
+        return number
+
+    with open_regular(path) as source:
+        data = source.read(limit + 1)
+    if len(data) > limit:
+        raise ValueError("JSON file exceeds limit")
+    return json.loads(data, parse_constant=reject_constant, parse_float=checked_float)
+
+
+def private_state(migrate=False) -> None:
+    """Make private storage without following app-directory symlinks."""
+    STATE.parent.mkdir(parents=True, exist_ok=True)
     for directory in (STATE, JOBS, THUMBS, TMP, SLOTS):
-        try:
-            directory.chmod(0o700)
-        except FileNotFoundError:
-            pass
-    for job in JOBS.glob("*.json"):
-        try:
-            if not job.is_symlink():
-                job.chmod(0o600)
-        except FileNotFoundError:
-            pass  # Another worker or the UI pruned it.
+        private_dir(directory)
+    if migrate:
+        for directory in (JOBS, THUMBS):
+            for path in directory.iterdir():
+                if path.suffix not in (".json", ".jpg"):
+                    continue
+                try:
+                    if stat.S_IMODE(path.lstat().st_mode) == 0o600:
+                        continue
+                    with open_regular(path) as source:
+                        if stat.S_IMODE(os.fstat(source.fileno()).st_mode) != 0o600:
+                            os.fchmod(source.fileno(), 0o600)
+                except OSError:
+                    continue
 
 
 def write_json(path: Path, data, indent=None) -> None:
     private = path.is_relative_to(STATE)
-    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700 if private else 0o755)
     if private:
         private_state()
-    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600 if private else 0o644)
-    with os.fdopen(fd, "w", encoding="utf-8") as output:
-        if private:
-            os.fchmod(output.fileno(), 0o600)
-        output.write(json.dumps(data, indent=indent, ensure_ascii=False) + "\n")
-    os.replace(tmp, path)
+    else:
+        path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=path.parent)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as output:
+            output.write(json.dumps(data, indent=indent, allow_nan=False) + "\n")
+        os.replace(tmp, path)
+    finally:
+        Path(tmp).unlink(missing_ok=True)
 
 
 JOB_ID = re.compile(r"[0-9]{8}-[0-9]{6}-[0-9a-f]{4}")
+RUN_ID = re.compile(r"[0-9a-f]{8}")
 
 
 def job_path(jid: str) -> Path:
@@ -338,32 +411,104 @@ def job_path(jid: str) -> Path:
     return JOBS / f"{jid}.json"
 
 
-def read_job(jid: str) -> dict | None:
+def stored_path(value) -> bool:
+    return isinstance(value, str) and len(value) <= 4096 and "\0" not in value and Path(value).is_absolute() and ".." not in Path(value).parts
+
+
+def output_path(job: dict, value) -> bool:
+    if not stored_path(value):
+        return False
+    parent = Path(value).parent
+    base = Path(job["options"]["folder"])
+    return parent == base or (job["options"]["perSite"] and parent.parent == base)
+
+
+def regular_file(path: Path | str):
     try:
-        return json.loads(job_path(jid).read_text())
-    except (OSError, ValueError):
+        info = os.lstat(path)
+        if stat.S_ISREG(info.st_mode):
+            return info
+    except OSError:
+        pass
+    return None
+
+
+def saved_file(job: dict, path: str) -> bool:
+    info = regular_file(path)
+    if not info:
+        return False
+    records = job.get("saved")
+    return records is None or any(r["path"] == path and same_file(r, info) for r in records)
+
+
+def same_file(record: dict, info) -> bool:
+    return (info.st_dev == record.get("dev") and info.st_ino in (record.get("inos") or [])
+            and ("ctime" not in record or record["ctime"] == info.st_ctime_ns))
+
+
+def display_text(value, limit: int) -> str:
+    return "".join(c for c in value[:limit] if c.isprintable()) if isinstance(value, str) else ""
+
+
+def read_job(jid: str, *, state_ready=False) -> dict | None:
+    try:
+        path = job_path(jid)
+        if not state_ready:
+            private_state()
+        job = read_json(path, MAX_JOB_JSON)
+    except (OSError, ValueError, RecursionError):
         return None
+    if not isinstance(job, dict) or job.get("id") != jid or job.get("state") not in (*ACTIVE, "done", "error", "canceled"):
+        return None
+    if not isinstance(job.get("url"), str) or not job["url"] or len(job["url"]) > MAX_URL or job.get("as") not in SAVE_AS:
+        return None
+    options = job.get("options")
+    if not isinstance(options, dict) or not stored_path(options.get("folder")):
+        return None
+    job["options"] = validate({**DEFAULTS, **options})
+    for key, limit in (("site", 253), ("kind", 10), ("title", 200), ("uploader", 80), ("error", 400), ("speed", 40), ("eta", 40)):
+        job[key] = display_text(job.get(key), limit)
+    for key, limit in (("created", 1e10), ("finished", 1e10)):
+        job[key] = finite(job.get(key), 0, limit)
+    files = job.get("files")
+    job["files"] = [f for f in files[:MAX_MEDIA_FILES] if output_path(job, f) and Path(f).suffix.lower() in MEDIA_EXT] if isinstance(files, list) else []
+    for key in ("reserved", "saved"):
+        records = job.get(key)
+        if records is not None:
+            job[key] = [r for r in records[:MAX_MEDIA_FILES] if isinstance(r, dict) and output_path(job, r.get("path"))
+                        and Path(r["path"]).suffix.lower() in MEDIA_EXT and type(r.get("dev")) is int
+                        and isinstance(r.get("inos"), list)] if isinstance(records, list) else []
+    expected_thumb = THUMBS / f"{jid}.jpg"
+    thumb_info = regular_file(expected_thumb) if job.get("thumb") == str(expected_thumb) else None
+    job["thumb"] = str(expected_thumb) if thumb_info and thumb_info.st_uid == os.getuid() and thumb_info.st_nlink == 1 else ""
+    return job
 
 
 def all_jobs() -> list[dict]:
     out = []
+    private_state()
     for f in JOBS.glob("*.json"):
-        try:
-            out.append(json.loads(f.read_text()))
-        except (OSError, ValueError):
-            continue
-    return sorted(out, key=lambda j: j.get("created") or 0, reverse=True)
+        if JOB_ID.fullmatch(f.stem) and (job := read_job(f.stem, state_ready=True)):
+            out.append(job)
+    return sorted(out, key=lambda j: j["created"], reverse=True)
 
 
 def worker_alive(job: dict) -> bool:
     pid = job.get("pid")
-    if not isinstance(pid, int) or pid <= 0:
+    if type(pid) is not int or pid <= 0:
         return False
     try:
-        cmd = Path(f"/proc/{pid}/cmdline").read_bytes().split(b"\0")
+        cmd = Path(f"/proc/{pid}/cmdline").read_bytes().split(b"\0")[:-1]
     except OSError:
         return False
-    return b"_run" in cmd and job["id"].encode() in cmd
+    script = os.fsencode(os.path.realpath(__file__))
+    prefix = [script, b"_run", job["id"].encode()]
+    run = job.get("run")
+    return (cmd[1:] == prefix or isinstance(run, str) and cmd[1:] == prefix + [run.encode("ascii", "ignore")])
+
+
+def pending_cleanup(job: dict) -> bool:
+    return job.get("state") == "canceled" and bool(job.get("pid") or job.get("reserved") or job.get("tmp") or job.get("copyTmp"))
 
 
 def reap(jobs: list[dict]) -> None:
@@ -371,7 +516,7 @@ def reap(jobs: list[dict]) -> None:
     now = time.time()
     for j in jobs:
         state = j.get("state")
-        needs_cancel_cleanup = state == "canceled" and bool(j.get("pid") or j.get("reserved"))
+        needs_cancel_cleanup = pending_cleanup(j)
         if (state not in ACTIVE and not needs_cancel_cleanup) or worker_alive(j):
             continue
         # Read again now that the worker is known to be gone: it may have finished since.
@@ -383,16 +528,12 @@ def reap(jobs: list[dict]) -> None:
             kill_job_processes(j)
             for r in j.get("reserved") or []:  # names it reserved in the download folder; it never finished
                 remove_if_ours(r)
-            j.update(state="error", error="Stopped before it finished", finished=now, pid=0, reserved=[])
-            write_json(job_path(j["id"]), j)
             clean_tmp(j)
-        elif state == "canceled" and (j.get("pid") or j.get("reserved")) and now - j.get("finished", 0) > 5:
-            kill_job_processes(j)
-            for r in j.get("reserved") or []:
-                remove_if_ours(r)
-            j.update(pid=0, reserved=[])
+            clean_thumb(j)
+            j.update(state="error", error="Stopped before it finished", finished=now, pid=0, pgid=0, reserved=[], tmp="", copyTmp="")
             write_json(job_path(j["id"]), j)
-            clean_tmp(j)
+        elif pending_cleanup(j) and now - j.get("finished", 0) > 5:
+            finish_cancel(j)
     # Work folders no live download owns (a worker killed outright leaves its own behind).
     # The job is read again here: one may have started since the list above was read.
     try:
@@ -402,7 +543,7 @@ def reap(jobs: list[dict]) -> None:
     for d in folders:
         if JOB_ID.fullmatch(d.name):
             j = read_job(d.name)
-            if j and j.get("state") in ACTIVE:
+            if j and (j.get("state") in ACTIVE or pending_cleanup(j)):
                 continue
         shutil.rmtree(d, ignore_errors=True)
 
@@ -416,7 +557,7 @@ def remove_if_ours(r) -> None:
         st = os.lstat(r["path"])
     except OSError:
         return
-    if st.st_dev == r.get("dev") and st.st_ino in (r.get("inos") or []):
+    if stat.S_ISREG(st.st_mode) and same_file(r, st):
         try:
             os.unlink(r["path"])
         except OSError:
@@ -429,9 +570,31 @@ def clean_tmp(job: dict) -> None:
     if not JOB_ID.fullmatch(jid):
         return
     shutil.rmtree(TMP / jid, ignore_errors=True)
-    t = job.get("tmp")
-    if isinstance(t, str) and Path(t).name == f".snag-{jid}":
-        shutil.rmtree(t, ignore_errors=True)
+    for key in ("tmp", "copyTmp"):
+        t = job.get(key)
+        run = job.get("run")
+        name = f".snag-{jid}" if key == "tmp" else f".snag-{jid}-{run}"
+        if key == "copyTmp" and (not isinstance(run, str) or not RUN_ID.fullmatch(run)):
+            continue
+        if output_path(job, t) and Path(t).name == name:
+            try:
+                info = Path(t).lstat()
+                if stat.S_ISDIR(info.st_mode) and not info.st_mode & 0o077 and info.st_uid == os.getuid():
+                    shutil.rmtree(t, ignore_errors=True)
+            except OSError:
+                pass
+
+
+def clean_thumb(job: dict) -> None:
+    jid, run = job["id"], job.get("run")
+    names = [f"{jid}.jpg"]
+    if isinstance(run, str) and RUN_ID.fullmatch(run):
+        names.append(f".{jid}-{run}.jpg")
+    for name in names:
+        try:
+            (THUMBS / name).unlink()
+        except OSError:
+            continue
 
 
 def same_disk(a: Path, b: Path) -> bool:
@@ -449,10 +612,11 @@ def work_dir(jid: str, out_dir: Path) -> Path:
 
 
 def prune(keep: int) -> None:
-    jobs = all_jobs()
-    done = [j for j in jobs if j.get("state") not in ACTIVE]
-    for j in done[max(0, keep - (len(jobs) - len(done))):]:
-        forget(j)
+    with admission_lock():
+        jobs = all_jobs()
+        done = [j for j in jobs if j.get("state") not in ACTIVE and not pending_cleanup(j)]
+        for j in done[max(0, keep - (len(jobs) - len(done))):]:
+            forget(j)
 
 
 def forget(job: dict) -> None:
@@ -467,7 +631,11 @@ def forget(job: dict) -> None:
 
 
 def new_job(info: dict, save_as: str, s: dict) -> dict:
-    jid = time.strftime("%Y%m%d-%H%M%S") + "-" + os.urandom(2).hex()
+    private_state(migrate=True)
+    while True:
+        jid = time.strftime("%Y%m%d-%H%M%S") + "-" + os.urandom(2).hex()
+        if not os.path.lexists(job_path(jid)):
+            break
     folder = folder_of(s)
     job = {
         "id": jid,
@@ -591,7 +759,9 @@ def notice(kind: str, jid: str) -> bool:
     if fd is None:
         return False
     try:
-        subprocess.Popen([sys.executable, os.path.realpath(__file__), kind, jid],
+        job = read_job(jid)
+        run = [job["run"]] if job and isinstance(job.get("run"), str) else []
+        subprocess.Popen([sys.executable, os.path.realpath(__file__), kind, jid, *run],
                          stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                          start_new_session=True, pass_fds=(fd,))
     except OSError:
@@ -611,19 +781,21 @@ def subreaper() -> None:
         pass
 
 
-def die_with_parent() -> None:
+def die_with_parent(parent=None) -> None:
     """In the child before exec: killed when the worker dies, however it dies."""
     try:
         import ctypes
         ctypes.CDLL(None, use_errno=True).prctl(1, signal.SIGKILL)  # PR_SET_PDEATHSIG
+        if parent is not None and os.getppid() != parent:
+            os._exit(1)
     except Exception:
         pass
 
 
-def media_tool_limits() -> None:
+def media_tool_limits(parent=None) -> None:
     """In an ffmpeg/ffprobe child: dies with the worker and can't use more than FFMPEG_MEMORY,
     whatever frame size a source claims (a huge frame fails instead of exhausting memory)."""
-    die_with_parent()
+    die_with_parent(parent)
     import resource
     resource.setrlimit(resource.RLIMIT_AS, (FFMPEG_MEMORY, FFMPEG_MEMORY))
 
@@ -632,19 +804,35 @@ def kill_job_processes(job: dict) -> None:
     """Kill what a dead worker left running: processes in its yt-dlp's group that are
     working on this job (its id is in their command line), so a reused pid is never hit."""
     pgid, jid = job.get("pgid"), (job.get("id") or "").encode()
-    if not isinstance(pgid, int) or pgid <= 1 or not jid:
+    if type(pgid) is not int or pgid <= 1 or not jid:
         return
+    expected_start = job.get("pgStart")
+    if expected_start is not None:
+        try:
+            if proc_stat(pgid)[19] != expected_start:
+                return
+        except (OSError, IndexError):
+            pass  # The leader may be gone, but the original group can still have members.
     for d in Path("/proc").iterdir():
         if not d.name.isdigit():
             continue
         try:
-            stat = (d / "stat").read_text()
-            if int(stat.rsplit(")", 1)[1].split()[2]) != pgid:
-                continue
-            if jid in (d / "cmdline").read_bytes():
-                os.kill(int(d.name), signal.SIGKILL)
+            pid = int(d.name)
+            fd = os.pidfd_open(pid)
+            try:
+                if int(proc_stat(pid)[2]) != pgid:
+                    continue
+                args = (d / "cmdline").read_bytes().split(b"\0")
+                if any(b"/" in arg and (jid in arg.split(b"/") or b".snag-" + jid in arg.split(b"/")) for arg in args):
+                    signal.pidfd_send_signal(fd, signal.SIGKILL)
+            finally:
+                os.close(fd)
         except (OSError, ValueError, IndexError):
             continue
+
+
+def proc_stat(pid: int) -> list[str]:
+    return Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()
 
 
 def notify_busy(why: str) -> None:
@@ -678,12 +866,12 @@ def disk_free(path: Path) -> int:
     try:
         return shutil.disk_usage(path).free
     except OSError:
-        return 1 << 62  # unknown: don't stop for it
+        return 0  # Can't verify the free-space floor.
 
 
-def spawn(jid: str) -> None:
+def spawn(jid: str, run: str) -> None:
     subprocess.Popen(
-        [sys.executable, os.path.realpath(__file__), "_run", jid],
+        [sys.executable, os.path.realpath(__file__), "_run", jid, run],
         stdin=subprocess.DEVNULL,
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
@@ -696,7 +884,7 @@ def existing_download(url: str, save_as: str) -> dict | None:
     for j in all_jobs():
         if j.get("url") == url and j.get("as") == save_as and j.get("state") == "done":
             files = j.get("files") or []
-            if files and all(os.path.exists(f) for f in files):
+            if files and all(saved_file(j, f) for f in files):
                 return j
     return None
 
@@ -712,13 +900,13 @@ def safe_dir_name(name: str) -> str:
 def ytdlp_command(job: dict, out_dir: Path, tmp_dir: Path, as_video_for_gif: bool) -> list[str]:
     o = job["options"]
     cmd = [
-        "yt-dlp", "--ignore-config", "--no-playlist", "-I", "1:10",
+        "yt-dlp", "--ignore-config", "--no-plugin-dirs", "--no-remote-components", "--no-playlist", "-I", "1:10",
         "--newline", "--progress", "--quiet", "--no-simulate", "--no-mtime",
         "--trim-filenames", "180",
         "--max-filesize", str(job_limits(job)[1]), "--socket-timeout", "30",
         "--progress-template", "download:SNAGP %(progress._percent_str)s|%(progress._speed_str)s|%(progress._eta_str)s",
         "--print", "video:SNAGM %(.{title,uploader,extractor_key,duration,id})j",
-        "--print", "after_move:SNAGF %(filepath)s",
+        "--print", "after_move:SNAGF %(filepath)j",
         "-P", str(out_dir), "-P", f"temp:{tmp_dir}",
         # A file link has no post id worth keeping in the name.
         "-o", "%(title).120B.%(ext)s" if job["kind"] in ("gif", "file") else o["filename"],
@@ -741,8 +929,40 @@ def ytdlp_command(job: dict, out_dir: Path, tmp_dir: Path, as_video_for_gif: boo
             cmd += ["-S", ",".join(sort)]
     if o["cookies"] != "off":
         cmd += ["--cookies-from-browser", o["cookies"]]
-    cmd += ["--", job["url"]]
+    cmd += ["--batch-file", "-"]
     return cmd
+
+
+def tool_lines(pipe):
+    """Discard oversized records without keeping a partial record or growing memory."""
+    while line := pipe.readline(MAX_TOOL_LINE + 1):
+        if len(line) > MAX_TOOL_LINE:
+            while line and not line.endswith(b"\n"):
+                line = pipe.readline(MAX_TOOL_LINE + 1)
+            continue
+        yield line.decode("utf-8", "replace").rstrip("\r\n")
+
+
+LOCAL_DEMUXERS = "aac,avi,flac,flv,gif,gif_pipe,matroska,webm,mov,mp4,m4a,3gp,mp3,mpeg,mpegts,mpegtsraw,mpegvideo,ogg,png_pipe,wav"
+
+
+def local_media_input(path: Path | str, *before_path: str) -> list[str]:
+    # Prevent saved bytes from being reinterpreted as a playlist or an external input.
+    return ["-protocol_whitelist", "file", "-format_whitelist", LOCAL_DEMUXERS, *before_path, str(path)]
+
+
+def rename_new(src: Path, dest: Path) -> None:
+    """Atomically publish a complete file without replacing an existing name."""
+    import ctypes
+    renameat2 = getattr(ctypes.CDLL(None, use_errno=True), "renameat2", None)
+    if renameat2 is not None:
+        if renameat2(-100, os.fsencode(src), -100, os.fsencode(dest), 1) == 0:  # AT_FDCWD, RENAME_NOREPLACE
+            return
+        err = ctypes.get_errno()
+        if err not in (errno.ENOSYS, errno.EINVAL, errno.EOPNOTSUPP):
+            raise OSError(err, os.strerror(err), dest)
+    os.link(src, dest, follow_symlinks=False)
+    src.unlink()
 
 
 def friendly_error(lines: list[str], job: dict) -> str:
@@ -764,14 +984,17 @@ def friendly_error(lines: list[str], job: dict) -> str:
     if "unable to download" in low or "timed out" in low or "name resolution" in low:
         return "Network error"
     msg = re.sub(r"^ERROR:\s*(\[[^\]]+\]\s*)?([\w-]+:\s*)?", "", last).strip()
-    return (msg or "Download failed")[:160]
+    msg = re.sub(r"https?://\S+", "[link]", msg, flags=re.I)
+    return ("".join(c for c in msg if c.isprintable()) or "Download failed")[:160]
 
 
 class Worker:
-    def __init__(self, jid: str):
+    def __init__(self, jid: str, expected_run=None):
         self.jid = jid
         self.job = read_job(jid)
         self.run_id = self.job.get("run") if self.job else None
+        if expected_run is not None and expected_run != self.run_id:
+            self.job = None
         self.last_write = 0.0
         self.proc: subprocess.Popen | None = None
         self.limit = ""
@@ -779,8 +1002,8 @@ class Worker:
         self.group_lock = threading.RLock()  # yt-dlp is reaped only under it; reentrant for the SIGTERM handler
         self.abort_lock = threading.RLock()
         self.aborted = False
+        self.stop_requested = False
         self.files: list[str] = []      # what yt-dlp reported as finished
-        self.outputs: list[str] = []    # names this job reserved in the download folder: only these are ever removed
         self.reserved: list[dict] = []  # the same, with device and inode, kept in the job file for reap
         self.deadline = 0.0             # time.monotonic() by which the whole download must be done
         self.gif_bytes = 0
@@ -797,7 +1020,7 @@ class Worker:
 
     def canceled(self) -> bool:
         cur = read_job(self.jid)
-        return cur is None or cur.get("state") == "canceled" or cur.get("run") != self.run_id
+        return self.stop_requested or cur is None or cur.get("state") == "canceled" or cur.get("run") != self.run_id
 
     def save(self, force=False, **fields) -> None:
         self.job.update(fields)
@@ -806,12 +1029,11 @@ class Worker:
             return
         with admission_lock():
             cur = read_job(self.jid)
-            abort_now = cur is None or cur.get("state") == "canceled" or cur.get("run") != self.run_id
+            abort_now = self.stop_requested or cur is None or cur.get("state") not in ACTIVE or cur.get("run") != self.run_id
             if not abort_now:
                 self.last_write = now
                 write_json(job_path(self.jid), self.job)
         if abort_now:
-            self.abort()
             raise SystemExit(0)
 
     def target_dir(self, base: Path) -> Path:
@@ -826,15 +1048,36 @@ class Worker:
             return f"Stopped: less than {min_free // 1024**3} GB left on the disk"
         return ""
 
+    def time_limit(self) -> str:
+        if self.deadline and time.monotonic() >= self.deadline:
+            return f"Stopped at the {job_limits(self.job)[0] // 60}-minute limit"
+        return ""
+
     def run(self) -> None:
         if not self.job:
             return
-        signal.signal(signal.SIGTERM, lambda *_: self.stop())
+        with admission_lock():
+            cur = read_job(self.jid)
+            if not cur or cur.get("state") != "queued" or cur.get("run") != self.run_id or worker_alive(cur):
+                return
+            self.job = cur
+            self.job.update(pid=os.getpid())
+            write_json(job_path(self.jid), self.job)
+        old_handler = signal.signal(signal.SIGTERM, lambda *_: setattr(self, "stop_requested", True))
         subreaper()
         try:
             self.download()
+        except SystemExit:
+            self.abort()
+        except (OSError, ValueError, subprocess.SubprocessError):
+            if self.canceled():
+                self.abort()
+            elif not self.aborted:
+                self.fail("Couldn't finish the download")
         finally:
             self.kill_proc()  # whatever happened, yt-dlp does not outlive this
+            self.release_slot()
+            signal.signal(signal.SIGTERM, old_handler)
 
     def download(self) -> None:
         o = self.job["options"]
@@ -846,10 +1089,15 @@ class Worker:
         try:
             base.mkdir(parents=True, exist_ok=True)
             tmp_dir = work_dir(self.jid, out_dir if out_dir.exists() else base)
-            tmp_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+            self.save(force=True, tmp=str(tmp_dir))
+            try:
+                tmp_dir.mkdir(mode=0o700)
+            except FileExistsError:
+                self.job["tmp"] = ""
+                raise
+            private_dir(tmp_dir)
         except OSError as e:
             return self.fail(f"Can't write to {base}: {e.strerror}")
-        self.job["tmp"] = str(tmp_dir)
         if not shutil.which("yt-dlp"):
             return self.fail("yt-dlp is not installed (install the yt-dlp package)")
 
@@ -865,19 +1113,33 @@ class Worker:
         # Everything is made in the job's own work folder and only moved into the download
         # folder when finished, under a name reserved for it (see commit).
         stage = tmp_dir / "out"
+        stage.mkdir(mode=0o700)
+        url = self.job["url"]
+        if not detect(url)["url"] or any(not c.isprintable() for c in url):
+            return self.fail("That isn't a link")
         cmd = ytdlp_command(self.job, stage, tmp_dir, gif)
         files, errors = self.files, []
         # Its own process group (so it and the ffmpeg it starts can be stopped together),
         # killed with the worker, and the group recorded so a crash can be cleaned up too.
-        self.proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, errors="replace", bufsize=1,
-                                     process_group=0, preexec_fn=die_with_parent)
-        self.save(force=True, pgid=self.proc.pid)
+        parent = os.getpid()
+        self.proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                     process_group=0, preexec_fn=lambda: die_with_parent(parent))
+        try:
+            with self.proc.stdin as source:
+                source.write((url + "\n").encode())
+        except BrokenPipeError:
+            pass
+        try:
+            pg_start = proc_stat(self.proc.pid)[19]
+        except (OSError, IndexError):
+            pg_start = None
+        self.save(force=True, pgid=self.proc.pid, pgStart=pg_start)
 
         w = threading.Thread(target=self.watch, args=(files, tmp_dir, base), daemon=True)
         w.start()
 
         def read_err():
-            for line in self.proc.stderr:
+            for line in tool_lines(self.proc.stderr):
                 line = line.strip()
                 if line:
                     errors.append(line)
@@ -895,6 +1157,8 @@ class Worker:
         if not reader.is_alive() and not t.is_alive():
             self.proc.stdout.close()
             self.proc.stderr.close()
+        elif not self.canceled():
+            return self.fail("Couldn't read the downloader output")
         if self.canceled():
             return self.abort()
         if not self.limit:
@@ -902,9 +1166,9 @@ class Worker:
         if self.limit:
             return self.fail(self.limit, limit=True)
         # Only unique media files yt-dlp finished inside this job's own folder count.
-        staged = list(dict.fromkeys(
-            f for f in files if os.path.isfile(f) and Path(f).resolve().is_relative_to(tmp_dir.resolve())
-        ))
+        staged = []
+        if not stage.is_symlink() and stage.resolve() == tmp_dir.resolve() / "out":
+            staged = [f for f in files if Path(f).parent == stage and regular_file(f)]
         files = [f for f in staged if Path(f).suffix.lower() in MEDIA_EXT]
         if not files:  # also when yt-dlp exits 0 without saving media (or saves .unknown_video)
             return self.fail("No video found at this link" if staged else friendly_error(errors, self.job))
@@ -930,13 +1194,12 @@ class Worker:
             files = gifs
         # The thumbnail comes from the staged file, so saving is the last step before "done".
         thumb = self.thumbnail(files[0]) if self.job["as"] != "audio" else ""
-        self.limit = self.check_space(tmp_dir, out_dir)
+        self.limit = self.time_limit() or self.check_space(tmp_dir, out_dir)
         if self.limit:
             return self.fail(self.limit, limit=True)
         try:
             files = [str(self.commit(Path(f), out_dir)) for f in files]
         except OSError as e:
-            self.remove_outputs()
             if self.limit:
                 return self.fail(self.limit, limit=True)
             return self.fail(f"Couldn't save to {out_dir}: {e.strerror or e}")
@@ -946,15 +1209,52 @@ class Worker:
         if not self.job.get("title"):
             self.job["title"] = Path(files[0]).stem
         self.save(force=True, state="done", percent=100, speed="", eta="", files=files, size=size, thumb=thumb, finished=time.time(),
-                  pid=0, reserved=[])
+                  pid=0, pgid=0, saved=self.reserved, reserved=[], tmp="", copyTmp="")
         with self.abort_lock:
             self.aborted = True  # finished under the lock: a late signal must not remove the saved file
-            self.reserved, self.outputs = [], []
+            self.reserved = []
         self.release_slot()  # the next download can start while this one is announced
         after(self.job)
         # From a helper, so this worker exits and frees its slot now.
         if o["notify"] and not notice("_done", self.jid):
             notify_done(self.job, buttons=False)
+
+    def run_media(self, cmd: list[str], timeout: float):
+        """Bound process output and stop promptly if the job is canceled."""
+        import selectors
+        parent = os.getpid()
+        end = min(self.deadline, time.monotonic() + timeout)
+        with subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                              preexec_fn=lambda: media_tool_limits(parent)) as proc:
+            try:
+                data = bytearray()
+                with selectors.DefaultSelector() as sel:
+                    sel.register(proc.stdout, selectors.EVENT_READ)
+                    while True:
+                        if self.canceled():
+                            raise SystemExit(0)
+                        left = end - time.monotonic()
+                        if left <= 0:
+                            raise subprocess.TimeoutExpired(cmd, timeout)
+                        if not sel.select(min(left, 0.25)):
+                            continue
+                        chunk = os.read(proc.stdout.fileno(), MAX_TOOL_LINE)
+                        if not chunk:
+                            break
+                        data.extend(chunk[:MAX_TOOL_LINE - len(data)])
+                while True:
+                    if self.canceled():
+                        raise SystemExit(0)
+                    left = end - time.monotonic()
+                    if left <= 0:
+                        raise subprocess.TimeoutExpired(cmd, timeout)
+                    try:
+                        return proc.wait(timeout=min(left, 0.25)), data.decode("utf-8", "replace")
+                    except subprocess.TimeoutExpired:
+                        continue
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
 
     def to_gif(self, src: Path, tmp_dir: Path, errors: list[str], out_dir: Path | None = None) -> Path | None:
         """One GIF, made in the work folder, within what is left of this download's time and GIF budget."""
@@ -992,9 +1292,10 @@ class Worker:
         palette = tmp_dir / "palette.png"
         # Two passes (palette, then the GIF), so no pass keeps the whole clip in memory.
         passes = [
-            ["ffmpeg", "-nostdin", "-v", "error", "-y", "-threads", "2", "-t", str(GIF_MAX_SECONDS), "-i", str(src),
+            ["ffmpeg", "-nostdin", "-v", "error", "-y", "-threads", "2", "-t", str(GIF_MAX_SECONDS), *local_media_input(src, "-i"),
              "-vf", f"fps={fps},{size},palettegen=stats_mode=diff", str(palette)],
-            ["ffmpeg", "-nostdin", "-v", "error", "-y", "-threads", "2", "-t", str(GIF_MAX_SECONDS), "-i", str(src), "-i", str(palette),
+            ["ffmpeg", "-nostdin", "-v", "error", "-y", "-threads", "2", "-t", str(GIF_MAX_SECONDS),
+             *local_media_input(src, "-i"), *local_media_input(palette, "-i"),
              "-lavfi", f"fps={fps},{size}[v];[v][1:v]paletteuse=dither=sierra2_4a", "-loop", "0", "-fs", str(cap), str(dest)],
         ]
         for cmd in passes:
@@ -1003,12 +1304,12 @@ class Worker:
                 self.limit = f"Stopped at the {max_time // 60}-minute limit"
                 break
             try:
-                r = subprocess.run(cmd, capture_output=True, text=True, timeout=left, preexec_fn=media_tool_limits)
+                code, output = self.run_media(cmd, left)
             except subprocess.TimeoutExpired:
                 self.limit = f"Stopped at the {max_time // 60}-minute limit"
                 break
-            if r.returncode != 0:
-                errors += [l for l in r.stderr.splitlines() if l.strip()][-3:]
+            if code != 0:
+                errors += [l for l in output.splitlines() if l.strip()][-3:]
                 break
         else:
             if min(disk_free(tmp_dir), disk_free(probe)) < min_free:
@@ -1024,48 +1325,62 @@ class Worker:
         return None
 
     def commit(self, src: Path, out_dir: Path) -> Path:
-        """Move a finished file into the download folder without ever replacing a file there.
-
-        The name is reserved first by creating it exclusively (O_EXCL), so neither an existing
-        file nor another download can hold it; the file is then renamed onto that placeholder.
-        When out_dir is on another file system (e.g. extractor_key switched perSite onto a mount),
-        the file is staged onto out_dir first after checking free space, then renamed into place.
-        When no free name is left, the file is not saved rather than replacing anything."""
+        """Journal the file's identity before publishing it with a no-replace rename."""
         out_dir.mkdir(parents=True, exist_ok=True)
-        src_st = os.stat(src)
+        src_st = regular_file(src)
+        if not src_st or src_st.st_nlink != 1 or src_st.st_uid != os.getuid():
+            raise OSError(errno.EINVAL, "Not a regular staged file", src)
         _, _, min_free = job_limits(self.job)
         cross = not same_disk(src.parent, out_dir)
         if disk_free(out_dir) - (src_st.st_size if cross else 0) < min_free:
             self.limit = f"Stopped: less than {min_free // 1024**3} GB left on the disk"
             raise OSError(errno.ENOSPC, self.limit)
+        prepared = src
+        if cross:
+            copy_dir = out_dir / f".snag-{self.jid}-{self.run_id}"
+            if not self.job.get("copyTmp"):
+                self.save(force=True, copyTmp=str(copy_dir))
+                try:
+                    copy_dir.mkdir(mode=0o700)
+                except FileExistsError:
+                    self.job["copyTmp"] = ""
+                    raise
+                private_dir(copy_dir)
+            with tempfile.NamedTemporaryFile(dir=copy_dir, delete=False) as dst, src.open("rb") as source:
+                prepared = Path(dst.name)
+                while chunk := source.read(1024 * 1024):
+                    if self.canceled():
+                        raise SystemExit(0)
+                    self.limit = self.time_limit()
+                    if self.limit:
+                        raise OSError(errno.ETIMEDOUT, self.limit)
+                    if disk_free(out_dir) - len(chunk) < min_free:
+                        self.limit = f"Stopped: less than {min_free // 1024**3} GB left on the disk"
+                        raise OSError(errno.ENOSPC, self.limit)
+                    dst.write(chunk)
+            src_st = prepared.stat()
+        prepared.chmod(stat.S_IMODE(src_st.st_mode) & 0o666)
         for n in range(1, MAX_NAMES + 1):
+            self.limit = self.time_limit()
+            if self.limit:
+                raise OSError(errno.ETIMEDOUT, self.limit)
             dest = out_dir / (src.name if n == 1 else f"{src.stem} ({n}){src.suffix}")
-            try:
-                fd = os.open(dest, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644)
-            except FileExistsError:
+            if os.path.lexists(dest):
                 continue
-            ph = os.fstat(fd)
-            os.close(fd)
-            self.outputs.append(str(dest))  # ours from here on, so a cancel cleans it up too
-            record = {"path": str(dest), "dev": ph.st_dev, "inos": [ph.st_ino, src_st.st_ino]}
+            record = {"path": str(dest), "dev": src_st.st_dev, "inos": [src_st.st_ino]}
             self.reserved.append(record)
             self.save(force=True, reserved=self.reserved)
+            try:
+                rename_new(prepared, dest)
+            except FileExistsError:
+                self.reserved.remove(record)
+                continue
+            info = regular_file(dest)
+            if not info or not same_file(record, info):
+                raise OSError(errno.ESTALE, "Saved file changed while publishing", dest)
+            record["ctime"] = info.st_ctime_ns
             if cross:
-                part = out_dir / f".snag-{self.jid}-{n}.part"
-                try:
-                    pfd = os.open(part, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
-                    with os.fdopen(pfd, "wb") as dst_f, open(src, "rb") as src_f:
-                        shutil.copyfileobj(src_f, dst_f)
-                    part_st = os.lstat(part)
-                    record["inos"].append(part_st.st_ino)
-                    self.save(force=True, reserved=self.reserved)
-                    os.replace(part, dest)
-                    src.unlink(missing_ok=True)
-                except BaseException:
-                    part.unlink(missing_ok=True)
-                    raise
-            else:
-                os.replace(src, dest)
+                src.unlink(missing_ok=True)
             return dest
         raise FileExistsError(errno.EEXIST, f"no free name for {src.name}")
 
@@ -1073,17 +1388,9 @@ class Worker:
         """Delete what this download saved in the download folder (a stop or cancel keeps nothing).
         Inode-checked when reserved records exist, so a replacement file is never touched."""
         with self.abort_lock:
-            reserved, outputs = self.reserved, self.outputs
-            self.reserved, self.outputs = [], []
-        reserved_paths = {r.get("path") for r in reserved if isinstance(r, dict)}
+            reserved, self.reserved = self.reserved, []
         for r in reserved:
             remove_if_ours(r)
-        for f in outputs:
-            if f not in reserved_paths:
-                try:
-                    os.unlink(f)
-                except OSError:
-                    pass
 
     def abort(self) -> None:
         """Canceled: stop everything and leave nothing behind."""
@@ -1101,34 +1408,42 @@ class Worker:
             superseded = self.superseded(cur)
             if not superseded:
                 clean_tmp(self.job)
+                clean_thumb(self.job)
             if cur and cur.get("state") == "canceled" and not superseded:
-                cur.update(pid=0, reserved=[])
+                cur.update(pid=0, pgid=0, reserved=[], tmp="", copyTmp="")
                 write_json(job_path(self.jid), cur)
 
     def read_out(self, files: list[str]) -> None:
         """yt-dlp's output: progress, metadata and finished files (in its own thread, so a
         process that keeps the pipe open can never keep the worker waiting)."""
         try:
-            for line in self.proc.stdout:
-                line = line.rstrip("\n")
+            for line in tool_lines(self.proc.stdout):
                 if line.startswith("SNAGP "):
                     pct, speed, eta = (line[6:].split("|") + ["", "", ""])[:3]
                     p = finite(pct.strip().rstrip("%"), 0, 100)
-                    self.save(percent=round(p, 1), speed=speed.strip() if "Unknown" not in speed else "", eta=eta.strip() if "Unknown" not in eta else "")
+                    self.save(percent=round(p, 1), speed=speed.strip()[:40] if "Unknown" not in speed else "",
+                              eta=eta.strip()[:40] if "Unknown" not in eta else "")
                 elif line.startswith("SNAGM "):
                     try:
                         m = json.loads(line[6:])
-                    except ValueError:
-                        m = {}
+                    except (ValueError, RecursionError):
+                        continue
+                    if not isinstance(m, dict):
+                        continue
                     self.save(
                         force=True,
-                        title=str(m.get("title") or "")[:200],
-                        uploader=str(m.get("uploader") or "")[:80],
+                        title=display_text(m.get("title"), 200),
+                        uploader=display_text(m.get("uploader"), 80),
                         duration=finite(m.get("duration"), 0, 1e7) if isinstance(m.get("duration"), (int, float)) else 0,
-                        site=self.job["site"] if self.job["kind"] != "page" else str(m.get("extractor_key") or self.job["site"])[:40],
+                        site=self.job["site"] if self.job["kind"] != "page" else (display_text(m.get("extractor_key"), 40) or self.job["site"]),
                     )
                 elif line.startswith("SNAGF "):
-                    files.append(line[6:])
+                    try:
+                        name = json.loads(line[6:])
+                    except (ValueError, RecursionError):
+                        continue
+                    if stored_path(name) and name not in files and len(files) < MAX_MEDIA_FILES:
+                        files.append(name)
         except (SystemExit, ValueError, OSError):
             pass  # canceled (save() already cleaned up) or the pipe was closed
 
@@ -1154,11 +1469,12 @@ class Worker:
                     continue
             for pid in killed:
                 try:
-                    os.waitpid(pid, 0)
+                    os.waitpid(pid, os.WNOHANG)
                 except ChildProcessError:
                     pass
             if not killed:
                 return
+            time.sleep(0.02)
 
     def leader_exited(self) -> bool:
         """Whether yt-dlp has exited, without reaping it: until it is reaped its pid, and so its
@@ -1180,19 +1496,18 @@ class Worker:
 
     def reap_proc(self) -> int:
         with self.group_lock:
-            return self.proc.wait()
+            return self.proc.wait(timeout=2)
 
     def watch(self, files: list[str], tmp_dir: Path, base: Path) -> None:
         """Stop yt-dlp when the download runs too long, grows too big or the disk fills up.
         When yt-dlp itself is gone, anything it left in its group is killed, so nothing it
         started can keep writing, or keep the output pipe (and the worker) open."""
-        max_time, _, _ = job_limits(self.job)
         while True:
             done = self.leader_exited()
-            if time.monotonic() > self.deadline:
-                self.limit = f"Stopped at the {max_time // 60}-minute limit"
-            else:
-                self.limit = self.check_space(tmp_dir, self.target_dir(base))
+            if self.canceled():
+                self.kill_proc()
+                return
+            self.limit = self.time_limit() or self.check_space(tmp_dir, self.target_dir(base))
             if self.limit:
                 self.kill_proc()
                 return
@@ -1213,7 +1528,6 @@ class Worker:
         self.kill_group(signal.SIGKILL)
 
     def thumbnail(self, f: str) -> str:
-        THUMBS.mkdir(parents=True, exist_ok=True, mode=0o700)
         out = THUMBS / f"{self.jid}.jpg"
         # A frame a little way in: many videos open on black.
         start = 0.0
@@ -1221,37 +1535,43 @@ class Worker:
         if left < 1:
             return ""
         try:
-            d = finite(subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", f],
-                                      capture_output=True, text=True, timeout=min(10, left),
-                                      preexec_fn=media_tool_limits).stdout.strip() or 0, 0, 1e7)
+            code, output = self.run_media(["ffprobe", "-v", "error", "-show_entries", "format=duration",
+                                            "-of", "csv=p=0", *local_media_input(f)], min(10, left))
+            d = finite(output.strip(), 0, 1e7) if code == 0 else 0
             start = min(d * 0.15, 30.0) if d > 2 else 0.0
         except (ValueError, subprocess.SubprocessError, OSError):
             pass
+        tmp = str(THUMBS / f".{self.jid}-{self.run_id}.jpg")
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+        os.close(fd)
         try:
             # Scaled down first: thumbnail= keeps 30 frames, which must be small ones.
-            subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-y", "-threads", "2", "-ss", f"{start:.2f}", "-i", f, "-frames:v", "1",
-                            "-vf", "scale=w='min(320,iw)':h='min(320,ih)':force_original_aspect_ratio=decrease,thumbnail=30",
-                            str(out)], capture_output=True, timeout=max(1, min(30, self.deadline - time.monotonic())),
-                           preexec_fn=media_tool_limits)
-        except Exception:
+            code, _ = self.run_media(
+                ["ffmpeg", "-nostdin", "-v", "error", "-y", "-threads", "2", "-ss", f"{start:.2f}",
+                 *local_media_input(f, "-i"), "-frames:v", "1",
+                 "-vf", "scale=w='min(320,iw)':h='min(320,ih)':force_original_aspect_ratio=decrease,thumbnail=30", tmp], 30)
+            if code == 0 and 0 < os.path.getsize(tmp) <= 1024 * 1024:
+                os.replace(tmp, out)
+                return str(out)
+        except (OSError, subprocess.SubprocessError):
             return ""
-        return str(out) if out.exists() else ""
+        finally:
+            Path(tmp).unlink(missing_ok=True)
+        return ""
 
     def fail(self, msg: str, limit=False) -> None:
         self.release_slot()
+        self.remove_outputs()
         clean_tmp(self.job)
-        self.save(force=True, state="error", error=msg, speed="", eta="", finished=time.time(), pid=0, limit=limit, reserved=[])
+        clean_thumb(self.job)
+        self.save(force=True, state="error", error=msg, speed="", eta="", finished=time.time(), pid=0, pgid=0,
+                  limit=limit, reserved=[], tmp="", copyTmp="")
         if limit:
             # Always told, whatever the notification setting.
             if not notice("_limit", self.jid):
                 notify_limit(self.job, buttons=False)
         elif self.job["options"]["notify"]:
             notify(["--urgency=normal"], "Snag failed", msg)
-
-    def stop(self) -> None:
-        self.abort()
-        raise SystemExit(0)
-
 
 # ---------------------------------------------------------------------------
 # After a download
@@ -1302,7 +1622,7 @@ def reveal(f: str) -> None:
 
 def after(job: dict) -> None:
     what = job["options"].get("afterDownload")
-    files = job.get("files") or []
+    files = [f for f in job.get("files") or [] if saved_file(job, f)]
     if not files:
         return
     if what == "copy-file":
@@ -1342,10 +1662,12 @@ def human_size(n: float) -> str:
 
 
 def notify_limit(job: dict, buttons=True) -> None:
-    what = job.get("title") or job.get("url") or ""
+    what = job.get("title") or job.get("site") or "Download"
     body = f"{what}\n{job.get('error') or 'Stopped at a limit'}. The partial file is removed."
     extra = ["--urgency=normal"] + (["--action=limits=Change limits", "--action=retry=Retry"] if buttons else [])
     choice = notify(extra, "Snag stopped a download", body, wait=buttons)
+    if choice and not current_notice(job, "error"):
+        return
     if choice == "limits":
         try:
             subprocess.Popen(["omarchy-shell", "jvdp.snag", "showLimits"], stdin=subprocess.DEVNULL,
@@ -1357,7 +1679,9 @@ def notify_limit(job: dict, buttons=True) -> None:
 
 
 def notify_done(job: dict, again=False, buttons=True) -> None:
-    files = job["files"]
+    files = [f for f in job["files"] if saved_file(job, f)]
+    if not files:
+        return
     name = os.path.basename(files[0])
     more = f" (+{len(files) - 1} more)" if len(files) > 1 else ""
     copied = {"copy-file": " · copied", "copy-path": " · path copied"}.get(job["options"].get("afterDownload"), "")
@@ -1367,6 +1691,11 @@ def notify_done(job: dict, again=False, buttons=True) -> None:
     if job.get("thumb"):
         extra.append(f"--icon={job['thumb']}")
     choice = notify(extra, title, body, wait=buttons)
+    if choice and not current_notice(job, "done"):
+        return
+    files = [f for f in files if saved_file(job, f)]
+    if not files:
+        return
     if choice == "open":
         open_file(files[0])
     elif choice == "reveal":
@@ -1375,12 +1704,20 @@ def notify_done(job: dict, again=False, buttons=True) -> None:
         copy_files(files)
 
 
+def current_notice(job: dict, state: str) -> bool:
+    if not job.get("run"):  # History written before retries had run IDs.
+        return True
+    cur = read_job(job["id"])
+    return bool(cur and cur.get("run") == job["run"] and cur["state"] == state)
+
+
 # ---------------------------------------------------------------------------
 # Commands
 
 def cmd_get(args: list[str]) -> int:
     s = load_settings()
-    save_as, force, quiet, url = s["saveAs"], False, False, ""
+    save_as, force, quiet, url = s["saveAs"], False, False, None
+    automatic = False
     it = iter(args)
     for a in it:
         if a == "--":
@@ -1394,14 +1731,20 @@ def cmd_get(args: list[str]) -> int:
             force = True
         elif a == "--quiet":
             quiet = True
+        elif a == "--auto":
+            automatic = True
         elif a.startswith("-"):
             return die(f"unknown option {a}")
         else:
             url = a
     if save_as not in SAVE_AS:
         return die("--as takes video, gif or audio")
-    from_clipboard = not url
-    info = detect(url if url else clipboard_text())
+    if automatic and (url is None or s["clipboard"] != "auto"):
+        return 0
+    from_clipboard = url is None
+    info = detect(clipboard_text() if from_clipboard else url)
+    if automatic and not info.get("auto"):
+        return 0
     if not info["url"]:
         msg = "No link on the clipboard" if from_clipboard else "That isn't a link"
         if not quiet:
@@ -1415,33 +1758,58 @@ def cmd_get(args: list[str]) -> int:
                 notify_done(prev, again=True, buttons=False)
             print(prev["id"])
             return 0
-    JOBS.mkdir(parents=True, exist_ok=True, mode=0o700)
     with admission_lock():
+        if automatic and load_settings()["clipboard"] != "auto":
+            return 0
         reap(all_jobs())
-        why = admit()
+        if not force:
+            for j in all_jobs():
+                if j["state"] in ACTIVE and j["url"] == info["url"] and j["as"] == save_as:
+                    print(j["id"])
+                    return 0
+        why = admit(s)
         if why:
             if not quiet:
                 notify_busy(why)
             return die(why)
         job = new_job(info, save_as, s)
     prune(s["keep"])
-    spawn(job["id"])
+    if not start_worker(job):
+        return die("Couldn't start the download")
     if not quiet and s["notify"]:
         what = {"gif": "GIF", "audio": "audio"}.get(save_as, "video")
-        notify(["--expire-time=2500", "--transient"], f"Snagging {what}", f"{info['site']} · {info['url']}")
+        notify(["--expire-time=2500", "--transient"], f"Snagging {what}", info["site"])
     print(job["id"])
     return 0
+
+
+def start_worker(job: dict) -> bool:
+    try:
+        spawn(job["id"], job["run"])
+        return True
+    except OSError:
+        with admission_lock():
+            cur = read_job(job["id"])
+            if cur and cur.get("run") == job["run"] and cur["state"] == "queued":
+                cur.update(state="error", error="Couldn't start the download", finished=time.time())
+                write_json(job_path(job["id"]), cur)
+        return False
 
 
 def cmd_detect(args: list[str]) -> int:
     if args and args[0] == "--":
         text = " ".join(args[1:])
-    elif "--stdin" in args:
-        # A clipboard owner that never finishes sending must not keep this process around.
-        signal.signal(signal.SIGALRM, lambda *_: (print(json.dumps(detect("")), flush=True), os._exit(0)))
-        signal.alarm(3)
-        text = sys.stdin.buffer.read(65536)[:8192].decode("utf-8", "replace")
-        signal.alarm(0)
+    elif "--stdin" in args or "--watch-clipboard" in args:
+        text = ""
+        if (os.environ.get("CLIPBOARD_STATE", "data") == "data"
+                and ("--watch-clipboard" not in args or load_settings()["clipboard"] != "off")):
+            # A clipboard owner that never finishes sending must not keep this process around.
+            signal.signal(signal.SIGALRM, lambda *_: (print(json.dumps(detect("")), flush=True), os._exit(0)))
+            signal.alarm(3)
+            data = sys.stdin.buffer.read(MAX_CLIPBOARD + 1)
+            signal.alarm(0)
+            if len(data) <= MAX_CLIPBOARD:
+                text = data.decode("utf-8", "replace")
     elif "--clipboard" in args or not args:
         text = clipboard_text()
     else:
@@ -1452,7 +1820,7 @@ def cmd_detect(args: list[str]) -> int:
 
 def listing() -> dict:
     # Apply the permission migration even if no new job is created.
-    private_state()
+    private_state(migrate=True)
     with admission_lock():  # not racing a retry or a new download
         reap(all_jobs())
     jobs = all_jobs()  # read after reaping, so a download marked failed shows as failed
@@ -1464,41 +1832,58 @@ def listing() -> dict:
         for k, hi in (("percent", 100), ("duration", 1e7), ("size", 1e15), ("created", 1e10), ("finished", 1e10)):
             row[k] = finite(row.get(k), 0, hi)  # JSON the panel can always parse (no NaN/Infinity)
         row["size"] = int(row["size"])
-        row["exists"] = bool(j.get("files")) and all(os.path.exists(f) for f in j["files"])
+        row["exists"] = bool(j["files"]) and all(saved_file(j, f) for f in j["files"])
+        row["thumbUri"] = Path(j["thumb"]).as_uri() if j["thumb"] else ""
         out.append(row)
     return {"jobs": out, "active": sum(1 for j in out if j["state"] in ACTIVE)}
 
 
-def signature() -> tuple:
+def signature(with_settings=False) -> tuple:
     try:
         entries = list(os.scandir(JOBS))
     except OSError:
         return ()
     sig = []
+    if with_settings:
+        try:
+            st = CONFIG.lstat()
+            sig.append(("settings", st.st_ino, st.st_mtime_ns))
+        except OSError:
+            pass
     for e in entries:
-        if not e.name.endswith(".json"):
+        if not e.name.endswith(".json") or not JOB_ID.fullmatch(e.name[:-5]):
             continue
         try:
-            sig.append((e.name, e.stat().st_mtime_ns))
+            st = e.stat(follow_symlinks=False)
+            if stat.S_ISREG(st.st_mode):
+                sig.append((e.name, st.st_ino, st.st_mtime_ns))
         except OSError:
             pass  # vanished mid-scan
     return tuple(sorted(sig))
 
 
 def cmd_list(args: list[str]) -> int:
+    with_settings = "--with-settings" in args
+
+    def snapshot():
+        data = listing()
+        if with_settings:
+            data["settings"] = load_settings()
+        return json.dumps(data, allow_nan=False)
+
     if "--watch" not in args:
-        print(json.dumps(listing(), ensure_ascii=False, allow_nan=False))
+        print(snapshot())
         return 0
-    JOBS.mkdir(parents=True, exist_ok=True, mode=0o700)
+    private_state()
     last, last_full = None, 0.0
     try:
         while True:
-            sig = signature()
+            sig = signature(with_settings)
             now = time.monotonic()
             # Re-list every 10 s anyway: files deleted outside Snag, dead workers.
             if sig != last or now - last_full > 10:
-                print(json.dumps(listing(), ensure_ascii=False, allow_nan=False), flush=True)
-                last, last_full = signature(), now
+                print(snapshot(), flush=True)
+                last, last_full = sig, now
             time.sleep(0.4)
     except (BrokenPipeError, KeyboardInterrupt):
         return 0
@@ -1518,29 +1903,27 @@ def cmd_cancel(args: list[str]) -> int:
     target = need_job(args)
     with admission_lock():
         job = read_job(target["id"])
-        if not job or job.get("state") not in ACTIVE:
+        if not job or job.get("run") != target.get("run") or job.get("state") not in ACTIVE:
             return 0
-        pid = job.get("pid")
-        alive = worker_alive(job)
         job.update(state="canceled", speed="", eta="", finished=time.time(), error="")
         write_json(job_path(job["id"]), job)
-    if alive:
-        try:
-            os.killpg(os.getpgid(pid), signal.SIGTERM)
-        except OSError:
-            pass
     time.sleep(0.3)
     with admission_lock():  # a retry started meanwhile owns the work folder now
         cur = read_job(job["id"])
-        if cur and cur.get("state") == "canceled" and not worker_alive(cur):
-            kill_job_processes(cur)
-            for r in cur.get("reserved") or []:
-                remove_if_ours(r)
-            if cur.get("pid") or cur.get("reserved"):
-                cur.update(pid=0, reserved=[])
-                write_json(job_path(cur["id"]), cur)
-            clean_tmp(cur)
+        if cur and cur.get("run") == job.get("run") and pending_cleanup(cur) and not worker_alive(cur):
+            finish_cancel(cur)
     return 0
+
+
+def finish_cancel(job: dict) -> None:
+    """Finish an abandoned cancellation while holding the admission lock."""
+    kill_job_processes(job)
+    for r in job.get("reserved") or []:
+        remove_if_ours(r)
+    clean_tmp(job)
+    clean_thumb(job)
+    job.update(pid=0, pgid=0, reserved=[], tmp="", copyTmp="")
+    write_json(job_path(job["id"]), job)
 
 
 def cmd_retry(args: list[str]) -> int:
@@ -1554,41 +1937,53 @@ def cmd_retry(args: list[str]) -> int:
         job = read_job(job["id"])  # again, under the lock: a second retry may have won
         if not job or job.get("state") in ACTIVE or worker_alive(job):
             return 0
+        if pending_cleanup(job):
+            finish_cancel(job)
         why = admit()
         if why:
             notify_busy(why)
             return die(why)
-        job.update(state="queued", run=os.urandom(4).hex(), percent=0, error="", created=time.time(),
-                   pid=0, limit=False, reserved=[])
+        job.update(state="queued", run=os.urandom(4).hex(), percent=0, error="", created=time.time(), finished=0,
+                   pid=0, pgid=0, limit=False, reserved=[], saved=[], tmp="", copyTmp="", files=[], thumb="", size=0,
+                   title="", uploader="", speed="", eta="", duration=0)
         job["options"].update(limits_of(load_settings()))  # retry under the limits as they are now
         write_json(job_path(job["id"]), job)
-    spawn(job["id"])
-    return 0
+    return 0 if start_worker(job) else die("Couldn't start the download")
 
 
 def cmd_remove(args: list[str]) -> int:
     job = need_job(args)
     if job["state"] in ACTIVE:
         cmd_cancel(args)
-    if "--delete" in args:
-        for f in job.get("files") or []:
-            try:
-                os.unlink(f)
-            except OSError:
-                pass
-    forget(job)
+    with admission_lock():
+        cur = read_job(job["id"])
+        if not cur or cur.get("run") != job.get("run") or cur["state"] in ACTIVE:
+            return 0
+        if pending_cleanup(cur):
+            if worker_alive(cur):
+                return die("Download is still stopping")
+            finish_cancel(cur)
+        if "--delete" in args and cur["files"]:
+            if cur.get("saved") is None:
+                return die("This older download has no file identity; remove its file manually")
+            for r in cur["saved"]:
+                if r["path"] in cur["files"]:
+                    remove_if_ours(r)
+        forget(cur)
     return 0
 
 
 def cmd_clear(_args: list[str]) -> int:
-    for j in all_jobs():
-        if j.get("state") not in ACTIVE:
-            forget(j)
+    with admission_lock():
+        for j in all_jobs():
+            if j["state"] not in ACTIVE and not pending_cleanup(j):
+                forget(j)
     return 0
 
 
 def cmd_open(args: list[str]) -> int:
-    files = need_job(args).get("files") or []
+    job = need_job(args)
+    files = [f for f in job["files"] if saved_file(job, f)]
     if files:
         open_file(files[0])
     return 0
@@ -1600,14 +1995,16 @@ def cmd_reveal(args: list[str]) -> int:
         folder.mkdir(parents=True, exist_ok=True)
         open_file(str(folder))
         return 0
-    files = need_job(args).get("files") or []
+    job = need_job(args)
+    files = [f for f in job["files"] if saved_file(job, f)]
     if files:
         reveal(files[0])
     return 0
 
 
 def cmd_copy(args: list[str]) -> int:
-    copy_files([f for f in need_job(args).get("files") or [] if os.path.exists(f)], as_path="--path" in args)
+    job = need_job(args)
+    copy_files([f for f in job["files"] if saved_file(job, f)], as_path="--path" in args)
     return 0
 
 
@@ -1626,11 +2023,16 @@ def cmd_settings(args: list[str]) -> int:
         if isinstance(DEFAULTS[key], bool):
             value = raw.lower() in ("1", "true", "on", "yes")
         elif isinstance(DEFAULTS[key], int):
-            value = int(raw)
+            try:
+                value = int(raw)
+            except ValueError:
+                return die(f"{key} takes an integer")
         else:
             value = raw
-        s[key] = value
-        save_settings(s)
+        with admission_lock():
+            s = load_settings()
+            s[key] = value
+            save_settings(s)
         return 0
     return die("usage: snag settings [get [KEY] | set KEY VALUE]")
 
@@ -1645,24 +2047,26 @@ def cmd_version(_args: list[str]) -> int:
 
 
 def die(msg: str) -> int:
-    print(f"snag: {msg}", file=sys.stderr)
+    print("snag: " + "".join(c for c in msg if c.isprintable()), file=sys.stderr)
     return 1
 
 
 def main(argv: list[str]) -> int:
     cmd = argv[0] if argv else "get"
     rest = argv[1:]
+    if cmd in ("_run", "_limit", "_notify", "_done") and not rest:
+        return die("Missing download ID")
     if cmd == "_run":
-        Worker(rest[0]).run()
+        Worker(rest[0], rest[1] if len(rest) > 1 else None).run()
         return 0
     if cmd == "_limit":
         job = read_job(rest[0])
-        if job:
+        if job and job["state"] == "error" and (len(rest) == 1 or job.get("run") == rest[1]):
             notify_limit(job)
         return 0
     if cmd in ("_notify", "_done"):
         job = read_job(rest[0])
-        if job and job.get("files"):
+        if job and job["state"] == "done" and job["files"] and (len(rest) == 1 or job.get("run") == rest[1]):
             notify_done(job, again=cmd == "_notify")
         return 0
     table = {
@@ -1679,4 +2083,7 @@ def main(argv: list[str]) -> int:
 
 
 if __name__ == "__main__":
-    sys.exit(main(sys.argv[1:]))
+    try:
+        sys.exit(main(sys.argv[1:]))
+    except OSError as exc:
+        sys.exit(die(exc.strerror or str(exc)))

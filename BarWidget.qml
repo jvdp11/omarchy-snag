@@ -75,7 +75,7 @@ Panel {
   function tooltip() {
     if (!svc) return "Snag"
     if (busy) return "Snagging " + svc.activeCount + (svc.activeCount === 1 ? " download" : " downloads") + " · " + Math.round(svc.progress * 100) + "%"
-    if (suggesting) return "Right-click to snag the " + svc.clipLink.site + " link on the clipboard"
+    if (suggesting) return "Right-click to snag the link on the clipboard"
     return "Snag a video from a link · right-click: the link on the clipboard"
   }
 
@@ -98,7 +98,10 @@ Panel {
     saveAs = svc.setting("saveAs")
     tab = openTab || "snag"
     openTab = ""
-    clipPeek.running = true
+    if (fieldUrl === "" || fieldUrl === prefilled) {
+      prefilled = svc.clipboardMode !== "off" && svc.clipLink.known ? svc.clipLink.url : ""
+      fieldUrl = prefilled
+    }
   }
 
   onFieldUrlChanged: detectTimer.restart()
@@ -109,6 +112,12 @@ Panel {
       if (root.opened) { root.tab = "settings"; return }
       root.openTab = "settings"
       root.open()
+    }
+    function onClipboardModeChanged() {
+      if (root.svc.clipboardMode === "off" && root.prefilled && root.fieldUrl === root.prefilled) {
+        root.prefilled = ""
+        root.fieldUrl = ""
+      }
     }
   }
 
@@ -124,7 +133,7 @@ Panel {
       }
       if (detectProc.running) { root.detectAgain = true; return }
       root.detectedFor = root.fieldUrl
-      detectProc.command = [root.svc ? root.svc.bin : "snag", "detect", "--", root.fieldUrl.slice(0, 4096)]
+      detectProc.command = [root.svc ? root.svc.bin : "snag", "detect", "--", root.fieldUrl]
       detectProc.running = true
     }
   }
@@ -137,21 +146,6 @@ Panel {
       }
     }
     onExited: if (root.detectAgain) { root.detectAgain = false; detectTimer.restart() }
-  }
-  Process {
-    id: clipPeek
-    command: [root.svc ? root.svc.bin : "snag", "detect", "--clipboard"]
-    stdout: StdioCollector {
-      onStreamFinished: {
-        var info
-        try { info = JSON.parse(text) } catch (e) { return }
-        if (!info.url || !info.known) return
-        if (root.fieldUrl === "" || root.fieldUrl === root.prefilled) {
-          root.prefilled = info.url
-          root.fieldUrl = info.url
-        }
-      }
-    }
   }
   Process {
     id: browseProc
@@ -207,7 +201,7 @@ Panel {
     if (j.site) bits.push(j.site)
     bits.push(j.as === "gif" ? "GIF" : (j.as === "audio" ? "Audio" : "Video"))
     if (j.size) bits.push(humanSize(j.size))
-    if (!j.exists) bits.push("file moved or deleted")
+    if (!j.exists) bits.push("file moved, changed or deleted")
     else bits.push(ago(j.finished))
     return bits.join(" · ")
   }
@@ -380,6 +374,7 @@ Panel {
             TextField {
               id: urlField
               width: parent.width
+              maximumLength: 8192
               placeholderText: "Paste a link to a post or video"
               text: root.fieldUrl
               foreground: root.fg
@@ -469,7 +464,7 @@ Panel {
                 spacing: Style.space(2)
                 PanelActionButton {
                   iconText: root.glyph.folder
-                  tooltipText: "Open " + root.prettyPath(root.svc ? root.svc.folder : "")
+                  tooltipText: "Open the download folder"
                   foreground: root.fg
                   fontFamily: root.fontFamily
                   onClicked: if (root.svc) root.svc.openFolder()
@@ -539,6 +534,7 @@ Panel {
               TextField {
                 id: folderField
                 width: parent.width - browseButton.width - parent.spacing
+                maximumLength: 4096
                 placeholderText: root.svc ? root.prettyPath(root.svc.defaultFolder) : "~/Downloads"
                 text: root.svc ? root.prettyPath(root.svc.setting("folder")) : ""
                 foreground: root.fg
@@ -819,6 +815,7 @@ Panel {
     readonly property bool active: job.state === "queued" || job.state === "downloading" || job.state === "converting"
     readonly property bool done: job.state === "done"
     readonly property bool failed: job.state === "error" || job.state === "canceled"
+    readonly property string thumbnail: typeof job.thumbUri === "string" && job.thumbUri.indexOf("file:///") === 0 ? job.thumbUri : ""
     implicitHeight: Style.space(56)
 
     Rectangle {
@@ -849,15 +846,16 @@ Panel {
       Image {
         anchors.fill: parent
         visible: status === Image.Ready
-        source: row.job.thumb ? "file://" + row.job.thumb : ""
+        source: row.thumbnail
         fillMode: Image.PreserveAspectCrop
         asynchronous: true
         cache: false
         sourceSize.width: 160
+        sourceSize.height: 90
       }
       Text {
         anchors.centerIn: parent
-        visible: !row.job.thumb
+        visible: !row.thumbnail
         textFormat: Text.PlainText
         text: row.job.as === "audio" ? root.glyph.music : (row.failed ? root.glyph.alert : root.glyph.video)
         color: row.failed ? root.urgentColor : root.dim
@@ -865,7 +863,7 @@ Panel {
         font.pixelSize: Style.font.icon
       }
       Rectangle {
-        visible: row.job.as === "gif" && !!row.job.thumb
+        visible: row.job.as === "gif" && !!row.thumbnail
         anchors.left: parent.left
         anchors.bottom: parent.bottom
         anchors.margins: Style.space(3)

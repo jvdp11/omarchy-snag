@@ -16,9 +16,9 @@ extensions, no sketchy download sites, no right-click-save-as that gives you a
 
 - **One shortcut.** `Super + Alt + D` downloads the link on your clipboard. A
   notification says when it's done, with *Open*, *Show in folder* and *Copy*.
-- **Knows what you copied.** A dot appears on the bar icon when the clipboard
-  holds a link to a post you haven't saved yet. Open the panel and the link is
-  already filled in.
+- **Knows what you copied.** In *Suggest* mode, a dot appears on the bar icon
+  when the clipboard holds a link to a post you haven't saved yet. Open the
+  panel and the detected link is filled in.
 - **Video, GIF or audio.** Turn any clip into a proper looping GIF (sized and
   timed the way you like) or keep only the sound as MP3.
 - **Plays everywhere.** By default you get H.264 MP4, so the file plays on any
@@ -41,7 +41,7 @@ Vimeo, Twitch clips, Streamable, Imgur, Giphy, Tenor, LinkedIn, Tumblr and
 
 | Needs | Ships with Omarchy |
 |---|---|
-| `yt-dlp`, `ffmpeg` (with `ffprobe`) | yes |
+| Current `yt-dlp`, `ffmpeg` (with `ffprobe`) | yes |
 | `wl-clipboard` (`wl-paste`, `wl-copy`) | yes |
 | `python3` | yes |
 | `xdg-user-dir` (finds your Downloads folder), `xdg-open` | yes |
@@ -87,7 +87,7 @@ In the panel's *Settings* tab, stored in `~/.config/omarchy/omarchy-snag.json`:
 | Format | *MP4* (H.264 + AAC, plays everywhere) or *Original* (VP9, AV1… whatever is best) |
 | GIF width / frames | Size and frame rate of the GIFs |
 | Then | After a download (`afterDownload`): nothing, copy the file, copy its path, open it, or show it in the folder |
-| Copied links | *Ignore*, *Suggest* (the dot), or *Snag right away*: every post link you copy is downloaded |
+| Copied links | *Ignore* stops monitoring and filling the panel; the explicit clipboard shortcut still works. *Suggest* shows a dot. *Snag right away* queues recognized HTTPS links on supported hosts after the first observed clipboard event. |
 | Browser login | Use the login of Chromium, Brave, Chrome, Firefox, Vivaldi, Edge or Opera for posts you only see when logged in |
 | Notifications | When a download starts, finishes or fails (a download stopped at a limit is always reported) |
 | Limits: Stop after (`maxMinutes`) | 2, 5 (default), 15, 30 or 60 minutes per download (1 to 240 from the command line) |
@@ -133,7 +133,11 @@ Through the bar (`omarchy-shell jvdp.snag <method>`):
 | `grabAs URL KIND` | Same, as `video`, `gif` or `audio` |
 | `grabClipboard` | Download the link on the clipboard |
 | `openFolder` | Open the download folder |
-| `status` | Progress, clipboard link and folder, as JSON |
+| `status` | Active download count and progress, as JSON |
+
+`snag remove --delete` deletes a saved file only if it still matches the file
+Snag published. Jobs recorded by versions without file identity tracking can
+still be forgotten, but their files must be deleted manually.
 
 ## When a download fails
 
@@ -162,14 +166,17 @@ files and no processes behind.
 
 ## Privacy
 
-Copied text is checked for a link on your machine and never stored.
-Thumbnails are made from the downloaded file, so the panel loads nothing from the
-internet. Browser logins are only read when you turn that on, by yt-dlp, locally.
+Copied text is checked for a link on your machine. Only URLs queued for download
+are kept in history, not the surrounding clipboard text. Snag skips offers
+marked sensitive by the clipboard provider. Notifications and IPC status do not
+include clipboard URLs. Thumbnails are made from local media; GIF conversion and
+thumbnail probing don't open network inputs themselves. Downloads still use
+yt-dlp, and browser cookies are used only if you opt in to a browser login.
 
-Snag's state, jobs, thumbnail and temporary folders are `0700`, and the job files,
-which hold the download URLs, are `0600`. Existing permissions are tightened when
-the job list is loaded or a job is written. Media saved in your download folder is
-not touched.
+Snag's state and staging folders are `0700`. Settings, job files (which hold
+download URLs) and thumbnails are written as `0600`. Existing history and
+thumbnail permissions are tightened when the job list is loaded or a job is
+created. The permission migration does not change saved media.
 
 ## Troubleshooting
 

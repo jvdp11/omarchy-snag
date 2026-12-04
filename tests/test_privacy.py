@@ -21,8 +21,9 @@ class PrivacyTest(unittest.TestCase):
             old = jobs / "old.json"
             old.write_text("{}")
             old.chmod(0o644)
-            with patch.multiple(snag, STATE=state, JOBS=jobs, THUMBS=state / "thumbs", TMP=state / "tmp"):
-                snag.write_json(jobs / "new.json", {"url": "https://example.invalid"})
+            with patch.multiple(snag, STATE=state, JOBS=jobs, THUMBS=state / "thumbs", TMP=state / "tmp", SLOTS=state / "slots"):
+                snag.new_job({"url": "https://example.invalid", "site": "Example", "kind": "page"}, "video",
+                             {**snag.DEFAULTS, "folder": str(Path(d) / "out")})
                 self.assertEqual(state.stat().st_mode & 0o777, 0o700)
                 self.assertEqual(jobs.stat().st_mode & 0o777, 0o700)
                 for path in jobs.iterdir():
@@ -33,7 +34,7 @@ class PrivacyTest(unittest.TestCase):
             state = Path(d) / "state"
             jobs = state / "jobs"
             jobs.mkdir(parents=True)
-            with patch.multiple(snag, STATE=state, JOBS=jobs, THUMBS=state / "thumbs", TMP=state / "tmp"), patch.object(snag, "all_jobs", return_value=[]):
+            with patch.multiple(snag, STATE=state, JOBS=jobs, THUMBS=state / "thumbs", TMP=state / "tmp", SLOTS=state / "slots"), patch.object(snag, "all_jobs", return_value=[]):
                 snag.listing()
                 self.assertEqual(state.stat().st_mode & 0o777, 0o700)
                 self.assertEqual(jobs.stat().st_mode & 0o777, 0o700)

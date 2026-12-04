@@ -176,7 +176,7 @@ class LimitsTest(unittest.TestCase):
     def test_a_finished_download_frees_its_slot_before_the_notification(self):
         fake_tool(self.bin, "yt-dlp", (
             'for a in "$@"; do [ "$next" = 1 ] && [ -z "$out" ] && out="$a"; next=; [ "$a" = -P ] && next=1; done\n'
-            'mkdir -p "$out"; echo hi > "$out/clip.mp4"; echo "SNAGF $out/clip.mp4"\n'))
+            'mkdir -p "$out"; echo hi > "$out/clip.mp4"; printf \'SNAGF "%s"\\n\' "$out/clip.mp4"\n'))
         fake_tool(self.bin, "ffmpeg", "exit 1\n")
         fake_tool(self.bin, "ffprobe", "echo 0\n")
         self.settings(parallel=1)
@@ -213,7 +213,7 @@ class LimitsTest(unittest.TestCase):
         self.out.mkdir()
         dead = self.job()
         side = self.out / f".snag-{dead['id']}"
-        side.mkdir()
+        side.mkdir(mode=0o700)
         dead.update(created=0, tmp=str(side))
         snag.write_json(snag.job_path(dead["id"]), dead)
         (snag.TMP / dead["id"]).mkdir(parents=True)
@@ -268,7 +268,8 @@ class LimitsTest(unittest.TestCase):
         import subprocess
         job = self.job()
         # A stand-in for yt-dlp: the job id is in its command line, as yt-dlp's temp path is.
-        leftover = subprocess.Popen(["bash", "-c", "while :; do sleep 0.2; done", job["id"]], process_group=0)
+        leftover = subprocess.Popen(["bash", "-c", "while :; do sleep 0.2; done", str(snag.TMP / job["id"])],
+                                    process_group=0)
         job.update(created=0, pgid=leftover.pid)
         snag.write_json(snag.job_path(job["id"]), job)
         snag.reap(snag.all_jobs())
@@ -282,7 +283,8 @@ class LimitsTest(unittest.TestCase):
         mine.write_bytes(b"x")
         theirs.write_bytes(b"y")
         w = self.worker(job)
-        w.outputs = [str(mine)]
+        info = mine.stat()
+        w.reserved = [{"path": str(mine), "dev": info.st_dev, "inos": [info.st_ino]}]
         w.job["tmp"] = str(snag.TMP / job["id"])
         (snag.TMP / job["id"]).mkdir(parents=True)
         w.abort()
@@ -336,12 +338,12 @@ class LimitsTest(unittest.TestCase):
         with patch.object(snag, "MAX_NAMES", 3), self.assertRaises(FileExistsError):
             w.commit(stage / "clip.mp4", self.out)
         self.assertEqual({p.read_bytes() for p in self.out.iterdir()}, {b"theirs"})
-        self.assertEqual(w.outputs, [])
+        self.assertEqual(w.reserved, [])
 
     def test_a_download_named_like_an_existing_file_is_saved_beside_it(self):
         fake_tool(self.bin, "yt-dlp", (
             'for a in "$@"; do [ "$next" = 1 ] && [ -z "$out" ] && out="$a"; next=; [ "$a" = -P ] && next=1; done\n'
-            'mkdir -p "$out"; echo new > "$out/clip.mp4"; echo "SNAGF $out/clip.mp4"\n'))
+            'mkdir -p "$out"; echo new > "$out/clip.mp4"; printf \'SNAGF "%s"\\n\' "$out/clip.mp4"\n'))
         fake_tool(self.bin, "ffprobe", "echo 0\n")
         fake_tool(self.bin, "ffmpeg", "exit 1\n")
         self.out.mkdir()
@@ -457,7 +459,7 @@ class LimitsTest(unittest.TestCase):
         fake_tool(self.bin, "yt-dlp", (
             'for a in "$@"; do [ "$next" = 1 ] && [ -z "$out" ] && out="$a"; next=; [ "$a" = -P ] && next=1; done\n'
             f"setsid bash -c 'echo $$ > {marker}; exec sleep 100' &\n"
-            'mkdir -p "$out"; echo hi > "$out/clip.mp4"; echo "SNAGF $out/clip.mp4"\n'
+            'mkdir -p "$out"; echo hi > "$out/clip.mp4"; printf \'SNAGF "%s"\\n\' "$out/clip.mp4"\n'
             "sleep 0.5; exit 0\n"))
         fake_tool(self.bin, "ffprobe", "echo 0\n")
         fake_tool(self.bin, "ffmpeg", "exit 1\n")
@@ -552,7 +554,7 @@ class LimitsTest(unittest.TestCase):
             'for a in "$@"; do [ "$next" = 1 ] && [ -z "$out" ] && out="$a"; next=; [ "$a" = -P ] && next=1; done\n'
             'mkdir -p "$out"\n'
             'printf "#!/bin/sh\\nid\\n" > "$out/payload.unknown_video"\n'
-            'echo "SNAGF $out/payload.unknown_video"\n'))
+            'printf \'SNAGF "%s"\\n\' "$out/payload.unknown_video"\n'))
         job = self.job()
         snag.Worker(job["id"]).run()
         done = snag.read_job(job["id"])
@@ -563,7 +565,7 @@ class LimitsTest(unittest.TestCase):
     def test_fast_download_and_existing_gif_still_enforce_size_and_free_space_limits(self):
         fake_tool(self.bin, "yt-dlp", (
             'for a in "$@"; do [ "$next" = 1 ] && [ -z "$out" ] && out="$a"; next=; [ "$a" = -P ] && next=1; done\n'
-            'mkdir -p "$out"; head -c 5000 /dev/zero > "$out/fast.mp4"; echo "SNAGF $out/fast.mp4"\n'))
+            'mkdir -p "$out"; head -c 5000 /dev/zero > "$out/fast.mp4"; printf \'SNAGF "%s"\\n\' "$out/fast.mp4"\n'))
         job = self.job()
         with patch.object(snag, "job_limits", return_value=(60, 1000, 1)):
             snag.Worker(job["id"]).run()
@@ -585,7 +587,7 @@ class LimitsTest(unittest.TestCase):
         fake_tool(self.bin, "yt-dlp", (
             'for a in "$@"; do [ "$next" = 1 ] && [ -z "$out" ] && out="$a"; next=; [ "$a" = -P ] && next=1; done\n'
             'mkdir -p "$out"; echo video > "$out/clip.mp4"\n'
-            'echo "SNAGF $out/clip.mp4"; echo "SNAGF $out/clip.mp4"\n'))
+            'printf \'SNAGF "%s"\\n\' "$out/clip.mp4" "$out/clip.mp4"\n'))
         fake_tool(self.bin, "ffprobe", "echo 0\n")
         fake_tool(self.bin, "ffmpeg", "exit 1\n")
         job = self.job()
@@ -641,7 +643,6 @@ class LimitsTest(unittest.TestCase):
         mine = self.out / "clip.mp4"
         mine.write_bytes(b"mine")
         st = mine.stat()
-        w.outputs = [str(mine)]
         w.reserved = [{"path": str(mine), "dev": st.st_dev, "inos": [st.st_ino]}]
         mine.unlink()
         mine.write_bytes(b"theirs")
@@ -665,7 +666,7 @@ class LimitsTest(unittest.TestCase):
         reserved.write_bytes(b"")
         st = reserved.stat()
         side = self.out / f".snag-{job['id']}"
-        side.mkdir()
+        side.mkdir(mode=0o700)
         job.update(state="canceled", finished=0, pid=999999, tmp=str(side),
                    reserved=[{"path": str(reserved), "dev": st.st_dev, "inos": [st.st_ino]}])
         snag.write_json(snag.job_path(job["id"]), job)
@@ -694,8 +695,10 @@ class NotifierSlotsTest(unittest.TestCase):
                     os.close(fd)
 
     def test_already_snagged_without_a_free_slot_has_no_buttons(self):
-        job = {"id": "20261203-120000-abcd", "files": ["/x/clip.mp4"], "size": 1, "site": "X", "options": {}}
-        with patch.object(snag, "notify", return_value="") as n:
+        with tempfile.TemporaryDirectory() as d, patch.object(snag, "notify", return_value="") as n:
+            path = Path(d) / "clip.mp4"
+            path.touch()
+            job = {"id": "20261203-120000-abcd", "files": [str(path)], "size": 1, "site": "X", "options": {}}
             snag.notify_done(job, again=True, buttons=False)
         self.assertEqual(n.call_args.kwargs["wait"], False)
         self.assertFalse(any(a.startswith("--action") for a in n.call_args.args[0]))
