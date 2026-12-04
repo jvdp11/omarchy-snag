@@ -564,6 +564,40 @@ def remove_if_ours(r) -> None:
             pass
 
 
+def _renameat2_noreplace(src: Path, dest: Path) -> bool:
+    """rename(2) that fails with EEXIST instead of replacing dest. False when the kernel or
+    the file system doesn't offer it."""
+    try:
+        import ctypes
+        libc = ctypes.CDLL(None, use_errno=True)
+        fn = libc.renameat2
+    except (OSError, AttributeError):
+        return False
+    fn.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
+    at_fdcwd, rename_noreplace = -100, 1
+    if fn(at_fdcwd, os.fsencode(src), at_fdcwd, os.fsencode(dest), rename_noreplace) == 0:
+        return True
+    err = ctypes.get_errno()
+    if err in (errno.EINVAL, errno.ENOSYS, errno.ENOTSUP, errno.EOPNOTSUPP):
+        return False
+    raise OSError(err, os.strerror(err), str(dest))
+
+
+def publish(src: Path, dest: Path) -> None:
+    """Put src at dest in one atomic step that never replaces anything: FileExistsError when
+    dest exists, whoever made it. Where the file system has no no-replace rename, a hard
+    link is just as atomic; where it has neither, the file is not saved."""
+    if _renameat2_noreplace(src, dest):
+        return
+    try:
+        os.link(src, dest, follow_symlinks=False)
+    except FileExistsError:
+        raise
+    except OSError as e:
+        raise OSError(e.errno, "The download folder can't take a file without risking replacing one", str(dest)) from e
+    os.unlink(src)
+
+
 def clean_tmp(job: dict) -> None:
     """Remove a download's work folder(s): in the state folder, or beside the output."""
     jid = job.get("id") or ""
@@ -710,12 +744,16 @@ def admit(s: dict | None = None) -> str:
 
 
 class admission_lock:
-    """Serialises the admit-then-create step, so a burst of links can't slip past the limit."""
+    """Serialises queue changes; signal handlers must not acquire this lock."""
 
     def __enter__(self):
         private_state()
         self.fd = os.open(STATE / "admit.lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
-        fcntl.flock(self.fd, fcntl.LOCK_EX)
+        try:
+            fcntl.flock(self.fd, fcntl.LOCK_EX)
+        except BaseException:
+            os.close(self.fd)
+            raise
 
     def __exit__(self, *_):
         os.close(self.fd)
@@ -870,6 +908,7 @@ def disk_free(path: Path) -> int:
 
 
 def spawn(jid: str, run: str) -> None:
+    """Start only the specified run; a retry may replace it before launch."""
     subprocess.Popen(
         [sys.executable, os.path.realpath(__file__), "_run", jid, run],
         stdin=subprocess.DEVNULL,
@@ -951,20 +990,6 @@ def local_media_input(path: Path | str, *before_path: str) -> list[str]:
     return ["-protocol_whitelist", "file", "-format_whitelist", LOCAL_DEMUXERS, *before_path, str(path)]
 
 
-def rename_new(src: Path, dest: Path) -> None:
-    """Atomically publish a complete file without replacing an existing name."""
-    import ctypes
-    renameat2 = getattr(ctypes.CDLL(None, use_errno=True), "renameat2", None)
-    if renameat2 is not None:
-        if renameat2(-100, os.fsencode(src), -100, os.fsencode(dest), 1) == 0:  # AT_FDCWD, RENAME_NOREPLACE
-            return
-        err = ctypes.get_errno()
-        if err not in (errno.ENOSYS, errno.EINVAL, errno.EOPNOTSUPP):
-            raise OSError(err, os.strerror(err), dest)
-    os.link(src, dest, follow_symlinks=False)
-    src.unlink()
-
-
 def friendly_error(lines: list[str], job: dict) -> str:
     text = "\n".join(lines)
     errs = [l for l in lines if l.startswith("ERROR:")] or lines[-1:]
@@ -989,7 +1014,7 @@ def friendly_error(lines: list[str], job: dict) -> str:
 
 
 class Worker:
-    def __init__(self, jid: str, expected_run=None):
+    def __init__(self, jid: str, expected_run: str | None = None):
         self.jid = jid
         self.job = read_job(jid)
         self.run_id = self.job.get("run") if self.job else None
@@ -1325,7 +1350,7 @@ class Worker:
         return None
 
     def commit(self, src: Path, out_dir: Path) -> Path:
-        """Journal the file's identity before publishing it with a no-replace rename."""
+        """Journal the file's identity before publishing it with an atomic no-replace move."""
         out_dir.mkdir(parents=True, exist_ok=True)
         src_st = regular_file(src)
         if not src_st or src_st.st_nlink != 1 or src_st.st_uid != os.getuid():
@@ -1371,7 +1396,7 @@ class Worker:
             self.reserved.append(record)
             self.save(force=True, reserved=self.reserved)
             try:
-                rename_new(prepared, dest)
+                publish(prepared, dest)
             except FileExistsError:
                 self.reserved.remove(record)
                 continue
@@ -1382,6 +1407,7 @@ class Worker:
             if cross:
                 src.unlink(missing_ok=True)
             return dest
+        self.save(force=True, reserved=self.reserved)
         raise FileExistsError(errno.EEXIST, f"no free name for {src.name}")
 
     def remove_outputs(self) -> None:

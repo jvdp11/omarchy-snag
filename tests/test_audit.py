@@ -133,14 +133,14 @@ class FixtureTest(unittest.TestCase):
         src.write_bytes(b"original")
         src.chmod(0o755)
         worker = snag.Worker(job["id"])
-        rename = snag.rename_new
+        publish = snag.publish
 
         def claim_first(source, dest):
             if dest.name == src.name:
                 dest.write_bytes(b"other")
-            return rename(source, dest)
+            return publish(source, dest)
 
-        with patch.object(snag, "rename_new", side_effect=claim_first):
+        with patch.object(snag, "publish", side_effect=claim_first):
             saved = worker.commit(src, self.out)
         self.assertEqual((self.out / "clip.mp4").read_bytes(), b"other")
         self.assertEqual(saved.name, "clip (2).mp4")
