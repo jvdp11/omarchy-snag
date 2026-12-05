@@ -1,4 +1,4 @@
-# Snag
+# ![Snag for Omarchy](assets/readme-banner.svg)
 
 **Copy a link. Press a key. The video is in your Downloads.**
 
@@ -7,6 +7,8 @@ GIF from a link to a post: a clip on X, a YouTube video, an Instagram reel, a
 TikTok, a Reddit or Bluesky post, or a plain `.mp4` / `.gif` link. No browser
 extensions, no sketchy download sites, no right-click-save-as that gives you a
 `.webp`.
+
+[Install](#install) · [Shortcuts](#using-it) · [Settings](#settings) · [Command line](#command-line)
 
 <p align="center">
   <img src="preview.png" alt="The Snag panel: a link field, Video / GIF / Audio, and recent downloads with thumbnails" width="420">
